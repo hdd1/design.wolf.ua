@@ -403,6 +403,19 @@ final class CardHttpTest extends TestCase
         $this->assertStringContainsString('Платіж обробляється…', self::text($html));
         $this->assertMatchesRegularExpression('~data-pay-state[^>]*data-pay-wait~', $html);
         $this->assertStringContainsString('/assets/js/pay-state.js', $html);
+        // Поки чекаємо: «Купую» вимкнена з «Чекаємо підтвердження оплати карткою», «натисніть «Купую»» схована
+        $this->assertMatchesRegularExpression('~<button[^>]*data-ws-buy[^>]*data-pay-waiting[^>]*disabled~', $html);
+        $this->assertMatchesRegularExpression('~<div class="ws-soon"[^>]*data-ws-buy-wait>Чекаємо підтвердження оплати карткою</div>~u', $html);
+        $this->assertMatchesRegularExpression('~<div class="ws-soon"[^>]*data-ws-buy-hint hidden>~', $html);
+        $this->assertMatchesRegularExpression('~<div class="alert-d [a-z]+ ws-turn" data-ws-turn[^>]*data-pay-hide hidden>~', $html);
+        // Без ?pay — звичайний вигляд; повторна оплата карткою протягом 3 хв — відмова сервера
+        [, , $plain] = self::fetch("/orders/$orderId/", $this->client);
+        $this->assertMatchesRegularExpression('~<button[^>]*data-ws-buy(?![^>]*disabled)[^>]*>~', $plain);
+        $this->assertDoesNotMatchRegularExpression('~data-pay-waiting|data-pay-hide~', $plain);
+        [$code, $again] = $this->card($orderId, $this->client, 700);
+        $this->assertSame(422, $code);
+        $this->assertStringContainsString('Попередня оплата карткою ще обробляється — зачекайте кілька хвилин', self::text($again));
+        $this->assertSame(1, $this->paymentsCount($orderId));
 
         // Підтвердження: amount — число в JSON
         $r = self::wfp(self::callbackBody($ref, 700));
@@ -526,5 +539,95 @@ final class CardHttpTest extends TestCase
         $this->assertStringContainsString('Платіж не пройшов — гроші не списано', self::text($html));
         $this->assertDoesNotMatchRegularExpression('~data-pay-wait~', $html);
         $this->assertStringNotContainsString('pay-state.js', $html);
+    }
+
+    /** Вкладка картки: доопрацювання без доплати (P = 0) — «Доплата не потрібна» і перехід; немає нових макетів — причина, без форми */
+    public function test_card_tab_no_extra_and_no_layouts(): void
+    {
+        $this->money($this->client, 0);
+        [$free] = $this->order(1200, 1000, 1, OrderStatus::REWORK, ['paid_client' => 1200, 'paid_designer' => 1000]);
+        [$code, $q] = self::getJson("/orders/$free/buy", $this->client);
+        $this->assertSame(200, $code);
+        $this->assertSame([0, 0], [$q['quote']['amount_client'], $q['quote']['card']]);
+        $text = self::text($q['card_html']);
+        $this->assertStringContainsString('Доплата не потрібна', $text);
+        $this->assertStringContainsString('Перейти до «З балансу»', $text);
+        $this->assertStringContainsString('data-pay-goto="balance"', $q['card_html']);
+        $this->assertStringNotContainsString('<form', $q['card_html']);
+        $this->assertStringNotContainsString('Сплатити', $text);
+
+        [$empty] = $this->order(1200, 1000, 0);
+        [$code, $q] = self::getJson("/orders/$empty/buy", $this->client);
+        $this->assertSame(200, $code);
+        $this->assertSame(0, $q['quote']['new_layouts']);
+        $this->assertStringContainsString('Немає макетів для купівлі', self::text($q['card_html']));
+        $this->assertMatchesRegularExpression('~<button[^>]*data-pay-card-submit[^>]*disabled~', $q['card_html']);
+        $this->assertStringNotContainsString('<form', $q['card_html']);
+        $this->assertSame(0, $this->paymentsCount($free) + $this->paymentsCount($empty));
+    }
+
+    /**
+     * Без робочого простору (замовлення скасовано, поки клієнт платив): ще чекаємо — нейтральний рядок «Платіж обробляється…»,
+     * опитування немає; не пройшов — причина
+     */
+    public function test_no_workspace_shows_notice(): void
+    {
+        [$orderId] = $this->order(1200, 1000);
+        $this->money($this->client, 500);
+        [$ref] = $this->startPayment($orderId, 700);
+        Sql::exec('UPDATE design_orders SET status = ?, cancel_reason = ?, cancelled_at = NOW() WHERE id = ?',
+            [OrderStatus::CANCELLED, 'Клієнт передумав', $orderId]);
+        [$code, , $html] = self::fetch("/orders/$orderId/?pay=" . rawurlencode($ref), $this->client);
+        $this->assertSame(200, $code);
+        $this->assertStringContainsString("Платіж обробляється… Якщо гроші списано, вони з'являться на балансі wolf.ua", self::text($html));
+        $this->assertStringContainsString('data-pay-notice', $html);
+        $this->assertStringNotContainsString('pay-state.js', $html);
+        $this->assertStringNotContainsString('data-ws-buy', $html);
+
+        $this->assertSame(200, self::wfp(self::callbackBody($ref, 700, 'Declined'))[0]);
+        [, , $html] = self::fetch("/orders/$orderId/?pay=" . rawurlencode($ref), $this->client);
+        $this->assertStringContainsString('Платіж не пройшов — гроші не списано', self::text($html));
+        $this->assertStringNotContainsString('data-pay-notice', $html);
+        $this->assertSame([], $this->transactions());
+    }
+
+    /**
+     * Виняток, що вийшов із CardPayments::callback (тут — зламана конфігурація, tests/fixtures/pay-wayforpay-page.php під
+     * вбудованим `php -S`), — 500 {error: «Тимчасова помилка»} без тексту винятку; текст — лише в журналі
+     */
+    public function test_callback_endpoint_500_hides_exception(): void
+    {
+        $sock = stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int)substr(strrchr(stream_socket_get_name($sock, false), ':'), 1);
+        fclose($sock);
+        $log = (string)tempnam(sys_get_temp_dir(), 'wfp500');
+        $root = dirname(__DIR__, 2);
+        $proc = proc_open(['php', '-d', 'error_log=' . $log, '-d', 'log_errors=1', '-d', 'display_errors=0', '-S', "127.0.0.1:$port",
+            $root . '/tests/fixtures/pay-wayforpay-page.php'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, $root);
+        try {
+            $body = json_encode(['merchantAccount' => 'x', 'orderReference' => 'design-1-1', 'amount' => 700, 'currency' => 'UAH',
+                'transactionStatus' => 'Approved', 'merchantSignature' => str_repeat('a', 32)]);
+            $out = false;
+            $code = 0;
+            for ($i = 0; $i < 50 && $out === false; $i++) {
+                usleep(100000);
+                $ch = curl_init("http://127.0.0.1:$port/pay/wayforpay");
+                curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body, CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_HTTPHEADER => ['Content-Type: application/json'], CURLOPT_TIMEOUT => 10]);
+                $out = curl_exec($ch);
+                $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+                curl_close($ch);
+            }
+            $this->assertSame(500, $code, (string)$out);
+            $this->assertSame(['error' => 'Тимчасова помилка'], json_decode((string)$out, true));
+            $this->assertStringNotContainsString('LEAK', (string)$out);
+            $this->assertStringNotContainsString('LogicException', (string)$out);
+            usleep(200000);
+            $this->assertStringContainsString('LEAK-SECRET-0123456789', (string)file_get_contents($log), 'подробиці — у журналі');
+        } finally {
+            proc_terminate($proc);
+            proc_close($proc);
+            @unlink($log);
+        }
     }
 }

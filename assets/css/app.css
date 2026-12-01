@@ -854,6 +854,7 @@ body.pvv-open{overflow:hidden}
 .pay-state.error .ic{color:var(--red)}
 .pay-state.error .t{color:var(--red)}
 .pay-state [data-pay-state-sub][hidden]{display:none}
+.ws-turn[hidden]{display:none}
 .pay-redirect form{margin:var(--s-4) 0 var(--s-2)}
 @media (max-width:575px){
   .pay-tab{font-size:.76rem;padding:var(--s-2) .25rem}

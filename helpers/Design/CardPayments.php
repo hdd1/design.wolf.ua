@@ -29,6 +29,9 @@ final class CardPayments
 
     public const ERR_NO_CARD = 'Вистачає на балансі — оплатіть з балансу';
     public const ERR_CHANGED = 'Сума змінилася';
+    public const ERR_PENDING = 'Попередня оплата карткою ще обробляється — зачекайте кілька хвилин';
+    /** Скільки хвилин свіжий незавершений платіж (New, не зараховано) не дає створити новий для того ж замовлення й клієнта */
+    public const PENDING_MINUTES = 3;
     public const PAID_NOT_BOUGHT = 'Гроші зараховано на баланс, але покупку не проведено: ';
     /** state(): підтвердження ще не прийшло (сторінка замовлення опитує стан далі) */
     public const PROCESSING = 'Платіж обробляється…';
@@ -46,7 +49,10 @@ final class CardPayments
 
     /**
      * Новий платіж: ті самі умови, що для купівлі (клієнт замовлення, статус, некуплені макети, не субакаунт), не боржник,
-     * карткою є що платити (card > 0) і сума та, яку клієнт бачив (expectedCard), інакше «Сума змінилася».
+     * карткою є що платити (card > 0) і сума та, яку клієнт бачив (expectedCard), інакше «Сума змінилася». Платіж цього
+     * замовлення від цього клієнта, створений менш як PENDING_MINUTES тому і ще не підтверджений (New, не зараховано), —
+     * відмова ERR_PENDING (клієнт повернувся з WayForPay раніше за підтвердження й платить удруге); давніший New (покинута
+     * сторінка WayForPay) не заважає.
      * Повертає форму Purchase для автоматичної відправки на WayForPay: значення — рядки (productName/productCount/productPrice —
      * списки), amount — рівно той рядок, що підписано
      * @return array{action:string, fields:array<string, string|list<string>>}
@@ -66,6 +72,9 @@ final class CardPayments
         if ($q['debtor']) throw new DesignerException(Purchases::DEBTOR_TEXT);
         if ($q['card'] <= 0) throw new DesignerException(self::ERR_NO_CARD);
         if ($expectedCard !== $q['card']) throw new DesignerException(self::ERR_CHANGED);
+        $pending = Sql::value("SELECT id FROM design_wfp_payments WHERE order_id = ? AND customer_id = ? AND status = 'New' AND credited = 0
+                               AND created > NOW() - INTERVAL " . self::PENDING_MINUTES . ' MINUTE LIMIT 1', [$orderId, $customerId]);
+        if ($pending !== null) throw new DesignerException(self::ERR_PENDING);
 
         $merchant = Wfp::merchant();
         $domain = Wfp::domain();
@@ -270,8 +279,9 @@ final class CardPayments
 
     /**
      * Стан платежу для сторінки, куди клієнт повернувся з WayForPay: лише свій платіж свого замовлення (інакше null).
-     * text — для клієнта: оплачено / гроші на балансі з причиною / не пройшов / обробляється
-     * @return array{status:string, result:int, text:string}|null
+     * text — для клієнта: оплачено / гроші на балансі з причиною / не пройшов / обробляється; wait — результату ще немає
+     * (сторінка опитує далі, «Купую» вимкнена): не куплено, не на балансі і не «не пройшов»
+     * @return array{status:string, result:int, text:string, wait:bool}|null
      */
     public static function state(int $orderId, int $customerId, string $ref): ?array
     {
@@ -282,15 +292,17 @@ final class CardPayments
             [$ref, $orderId, $customerId, $customerId]);
         if ($r === null) return null;
         $result = (int)$r['result'];
+        $failed = (int)$r['credited'] === 0 && in_array($r['status'], self::FAILED, true);
         return [
             'status' => (string)$r['status'],
             'result' => $result,
             'text' => match (true) {
                 $result === self::RESULT_BOUGHT => 'Оплачено карткою',
                 $result === self::RESULT_ON_BALANCE => self::PAID_NOT_BOUGHT . $r['result_text'],
-                (int)$r['credited'] === 0 && in_array($r['status'], self::FAILED, true) => 'Платіж не пройшов — гроші не списано',
+                $failed => 'Платіж не пройшов — гроші не списано',
                 default => self::PROCESSING,
             },
+            'wait' => $result === self::RESULT_NONE && !$failed,
         ];
     }
 

@@ -14,9 +14,10 @@
  * «Скаргу надіслано {дата}»). Скасоване — «Скасовано: {причина}», бриф, пропозиції й листування лише для читання (без
  * робочого простору: прев'ю й макети видалено з диска).
  * ?pay={orderReference} — клієнт повернувся з WayForPay (етап 6, returnUrl; POST спершу перенаправляє pages/order-pay-return.php):
- * свій платіж цього замовлення (CardPayments::state) ще не підтверджено — плашка «Платіж обробляється…» (partials/pay-state) і
- * опитування стану (assets/js/pay-state.js); куплено — тост «Оплачено карткою»; гроші на балансі без покупки або платіж не
- * пройшов — плашка з причиною. Чужий / невідомий ref — нічого.
+ * свій платіж цього замовлення (CardPayments::state) ще не підтверджено — плашка «Платіж обробляється…» (partials/pay-state),
+ * «Купую» вимкнена, «чий хід» схований, опитування стану (assets/js/pay-state.js); куплено — тост «Оплачено карткою»; гроші на
+ * балансі без покупки або платіж не пройшов — плашка з причиною. Без робочого простору — рядок «обробляється» або причина.
+ * Чужий / невідомий ref — нічого.
  * Після помилки POST сторінку рендерить pages/order-update.php (pages/order-rework.php, order-cancel.php, order-complaint.php,
  * order-card.php) з $posted
  * @var array $params
@@ -68,7 +69,7 @@ $id = $order['id'];
 // Повернення з WayForPay: стан свого платежу (після помилки POST — ні)
 $payRef = $posted === null ? Http::str($_GET, 'pay') : '';
 $pay = $payRef !== '' ? CardPayments::state($id, $me, $payRef) : null;
-if ($pay !== null) $pay += ['ref' => $payRef, 'wait' => $pay['result'] === CardPayments::RESULT_NONE && $pay['text'] === CardPayments::PROCESSING];
+if ($pay !== null) $pay['ref'] = $payRef;
 $cancelled = $order['status'] === OrderStatus::CANCELLED;
 $orderCancel = $canCancel ? ['form' => $cancelForm, 'reason' => ($posted['form'] ?? '') === 'cancel' ? (string)$posted['text'] : ''] : null;
 $complaint = in_array($order['status'], [OrderStatus::PURCHASED, OrderStatus::REWORK], true)
@@ -216,8 +217,10 @@ View::render('layout', [
         'order' => $order,
         'state' => $state,
         'alert' => $alert,
-        // Без робочого простору (скасовано, поки платили) — причина оплати карткою замість плашки
+        // Без робочого простору (напр. скасовано, поки платили): гроші на балансі / не пройшов — як помилка, ще чекаємо — рядок
         'error' => $posted['error'] ?? ($workspace === null && $pay !== null && !$pay['wait'] ? $pay['text'] : null),
+        'notice' => $workspace === null && ($pay['wait'] ?? false)
+            ? CardPayments::PROCESSING . ' Якщо гроші списано, вони з\'являться на балансі wolf.ua' : null,
         'list' => $list,
         'cards' => $cards,
         'chosen' => $chosen,

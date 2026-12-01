@@ -4,6 +4,8 @@
 // - result 1 (куплено) — сторінка замовлення перечитується з тостом «Оплачено карткою» (?done=card, без ?pay);
 // - wait = false (гроші на балансі без покупки, платіж не пройшов) — плашка з текстом причини, опитування зупиняється;
 // - час вийшов — «Якщо гроші списано, вони з'являться на балансі — оновіть сторінку пізніше».
+// Поки чекаємо, «Купую» вимкнена, а «чий хід» схований (views/partials/workspace.php); причина чи кінець часу — «чий хід»
+// знову видно, і подія 'pay:settled' повертає «Купую» (assets/js/workspace-buy.js).
 // Збій мережі / 5xx — просто наступна спроба. Текст — лише через textContent.
 (function () {
   var box = document.querySelector('[data-pay-state][data-pay-wait]');
@@ -24,9 +26,16 @@
     icon.className = 'fal ' + iconCls;
   }
 
+  // Чекати більше нічого: «чий хід» і «Купую» — як без оплати карткою
+  function settle() {
+    document.querySelectorAll('[data-pay-hide]').forEach(function (e) { e.hidden = false; });
+    document.dispatchEvent(new CustomEvent('pay:settled'));
+  }
+
   function next() {
     if (Date.now() >= until) {
       show('info', 'Якщо гроші списано, вони з\'являться на балансі — оновіть сторінку пізніше', '', 'fa-clock');
+      settle();
       return;
     }
     setTimeout(poll, every);
@@ -43,6 +52,7 @@
       if (s.wait) { next(); return; }
       show('error', s.text, s.result === 2 ? 'Гроші лишаються на балансі wolf.ua. Менеджер Майстерні отримав сповіщення'
         : 'Спробуйте ще раз або оплатіть з балансу', 'fa-exclamation-circle');
+      settle();
     };
     xhr.onerror = next;
     xhr.send();

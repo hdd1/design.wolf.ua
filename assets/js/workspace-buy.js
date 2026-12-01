@@ -13,6 +13,9 @@
 //   відповідей. «Оплатити з балансу» на вкладці картки (data-pay-goto) відкриває «З балансу». «Сплатити Y грн карткою» — звичайна
 //   форма POST /orders/{id}/card (сторінка переходу на WayForPay): поки вміст перечитується — не відправляється, другий натиск —
 //   теж; повернення «Назад» (bfcache) — кнопка знову доступна.
+// - Поки оплата карткою обробляється (плашка ?pay=, data-pay-waiting на «Купую»), «Купую» вимкнена з «Чекаємо підтвердження
+//   оплати карткою» (і 'ws:layouts' її не вмикає); подія 'pay:settled' (assets/js/pay-state.js: результат прийшов / час вийшов)
+//   повертає звичайний стан.
 // HTML вкладок — лише з сервера (partials/pay-balance.php, pay-card.php, екранований); текст помилок — через textContent.
 (function () {
   var ws = window.DesignWs;
@@ -25,7 +28,17 @@
   var tabs = Array.prototype.slice.call(modalEl.querySelectorAll('[data-pay-tab]'));
   var errorBox = modalEl.querySelector('[data-pay-error]');
   var hint = document.querySelector('[data-ws-buy-hint]');
+  var waitHint = document.querySelector('[data-ws-buy-wait]');
   var loading = false, paying = false, bought = false, stale = false;
+  // Є некуплені макети (data-new-layouts з сервера, далі — 'ws:layouts')
+  var fresh = parseInt(buyBtn.dataset.newLayouts || '0', 10) > 0;
+  function waiting() { return buyBtn.hasAttribute('data-pay-waiting'); }
+
+  function buyState() {
+    buyBtn.disabled = !fresh || waiting();
+    if (hint) hint.hidden = fresh || waiting();
+    if (waitHint) waitHint.hidden = !waiting();
+  }
 
   function modal() { return window.bootstrap.Modal.getOrCreateInstance(modalEl); }
 
@@ -85,7 +98,7 @@
   }
 
   buyBtn.addEventListener('click', function () {
-    if (buyBtn.disabled || bought) return;
+    if (buyBtn.disabled || bought || waiting()) return;
     error('');
     modal().show();
     refresh();
@@ -180,8 +193,13 @@
   // «Купую» — лише коли є некуплені макети (дизайнер завантажив новий, макет видалено — панель перемальовується опитуванням)
   document.addEventListener('ws:layouts', function (e) {
     if (bought || !e.detail || String(e.detail.order) !== String(orderId)) return;
-    var fresh = e.detail.layouts.some(function (l) { return !l.purchased; });
-    buyBtn.disabled = !fresh;
-    if (hint) hint.hidden = fresh;
+    fresh = e.detail.layouts.some(function (l) { return !l.purchased; });
+    buyState();
+  });
+
+  document.addEventListener('pay:settled', function () {
+    if (bought) return;
+    buyBtn.removeAttribute('data-pay-waiting');
+    buyState();
   });
 })();

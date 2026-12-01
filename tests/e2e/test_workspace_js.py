@@ -14,8 +14,9 @@ page.route (адреса https://ws.test/ вигадана — у мережу �
 шле і форму не блокує); stage з опитування змінився — сторінка перечитується, але не поки в полі чату є текст;
 (7) етап 6, оплата карткою: вкладки вікна перемикаються, вкладка «Visa/Mastercard» перечитується разом із «З балансу»,
 «Оплатити з балансу» відкриває першу вкладку, «Сплатити … карткою» — один перехід (подвійний натиск нічого не шле);
-плашка «Платіж обробляється…» (?pay=) опитує стан: куплено — перехід на сторінку з «Оплачено карткою», гроші на балансі —
-причина й кінець опитування, 2 хв минули — «Якщо гроші списано…».
+плашка «Платіж обробляється…» (?pay=) опитує стан: поки чекаємо — «Купую» вимкнена («Чекаємо підтвердження оплати карткою»,
+'ws:layouts' її не вмикає), «чий хід» схований; куплено — перехід на сторінку з «Оплачено карткою», гроші на балансі —
+причина й кінець опитування, 2 хв минули — «Якщо гроші списано…»; в обох останніх «Купую» і «чий хід» повертаються.
 Запуск: python3 -m pytest tests/e2e/test_workspace_js.py -q
 """
 import json, os, re, subprocess
@@ -507,10 +508,31 @@ def pay_html(every=150, until=120000) -> str:
 WAIT = {'status': 'New', 'result': 0, 'text': 'Платіж обробляється…', 'wait': True}
 
 
+def assert_waiting(pg):
+    assert pg.is_disabled('[data-ws-buy]'), '«Купую» вимкнена, поки оплата карткою обробляється'
+    assert pg.inner_text('[data-ws-buy-wait]') == 'Чекаємо підтвердження оплати карткою'
+    assert pg.is_hidden('[data-ws-buy-hint]')
+    assert pg.is_hidden('[data-ws-turn]'), '«натисніть «Купую»» не показуємо'
+    # Опитування панелі (є некуплений макет) «Купую» не вмикає
+    pg.evaluate('''() => document.dispatchEvent(new CustomEvent('ws:layouts', {detail: {order: 1, layouts: [{id: 7, purchased: false}]}}))''')
+    assert pg.is_disabled('[data-ws-buy]')
+    pg.click('[data-ws-buy]', force=True)
+    pg.wait_for_timeout(300)
+    assert pg.query_selector('[data-pay].show') is None, 'вікно оплати не відкривається'
+
+
+def assert_settled(pg):
+    pg.wait_for_function('() => !document.querySelector("[data-ws-buy]").disabled', timeout=5000)
+    assert pg.is_hidden('[data-ws-buy-wait]')
+    assert pg.is_visible('[data-ws-turn]')
+    assert pg.inner_text('[data-ws-turn-text]') == 'Ваш хід: перевірте макети і натисніть «Купую»'
+
+
 def test_pay_state_polls_then_bought_reloads():
     def test(pg, site):
         site.state = lambda n: WAIT if n < 3 else {'status': 'Approved', 'result': 1, 'text': 'Оплачено карткою', 'wait': False}
         assert pg.inner_text('[data-pay-state-text]') == 'Платіж обробляється…'
+        assert_waiting(pg)
         pg.wait_for_url(BASE + '/orders/1/?done=card', timeout=5000)
         assert pg.inner_text('[data-order-page]') == 'Замовлення'
         assert site.states == ['/orders/1/card/design-1-5'] * 3, 'опитування до підтвердження'
@@ -521,12 +543,14 @@ def test_pay_state_on_balance_stops_polling():
     def test(pg, site):
         reason = 'Гроші зараховано на баланс, але покупку не проведено: Ціна змінилася — перевірте суму'
         site.state = lambda n: WAIT if n < 2 else {'status': 'Approved', 'result': 2, 'text': reason, 'wait': False}
+        assert_waiting(pg)
         pg.wait_for_function('() => document.querySelector("[data-pay-state]").classList.contains("error")', timeout=5000)
         assert pg.inner_text('[data-pay-state-text]') == reason
         assert 'Гроші лишаються на балансі' in pg.inner_text('[data-pay-state-sub]')
         n = len(site.states)
         pg.wait_for_timeout(600)
         assert len(site.states) == n == 2, 'опитування зупинилось'
+        assert_settled(pg)
     run(test, pay_html())
 
 
@@ -541,4 +565,5 @@ def test_pay_state_timeout_hint():
         pg.wait_for_timeout(500)
         assert len(site.states) == n, 'після 2 хв (тут — 700 мс) не опитує'
         assert pg.url == BASE + '/'
+        assert_settled(pg)
     run(test, pay_html(every=150, until=700))

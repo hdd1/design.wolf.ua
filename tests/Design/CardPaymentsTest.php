@@ -185,8 +185,9 @@ final class CardPaymentsTest extends TestCase
         $this->assertSame(500, $this->balance($this->client)['inv_sum']);
         $this->assertSame([], $this->transactions());
 
-        // Баланс у мінусі (в межах кредиту) — карткою вся ціна; кожна спроба — новий рядок
+        // Баланс у мінусі (в межах кредиту) — карткою вся ціна; кожна спроба — новий рядок (попередня — покинута понад 3 хв тому)
         $this->money($this->client, -300, 1000);
+        Sql::exec('UPDATE design_wfp_payments SET created = NOW() - INTERVAL 10 MINUTE WHERE order_reference = ?', [$ref]);
         $r2 = CardPayments::create($orderId, $this->client, 1200);
         $this->assertSame(['1200', ['1200']], [$r2['fields']['amount'], $r2['fields']['productPrice']]);
         $this->assertNotSame($ref, $r2['fields']['orderReference']);
@@ -253,6 +254,38 @@ final class CardPaymentsTest extends TestCase
         $this->assertSame([], $this->payments($orderId));
         CardPayments::create($orderId, $this->client, 600);
         $this->assertCount(1, $this->payments($orderId));
+    }
+
+    /**
+     * Попередня оплата карткою ще обробляється (New, не зараховано, створена < 3 хв тому) — новий платіж того ж замовлення
+     * не створюється; давніший New (покинута сторінка WayForPay), не-New (Declined), зарахований чи платіж іншого замовлення — не заважають
+     */
+    public function test_create_refuses_while_previous_pending(): void
+    {
+        $pending = 'Попередня оплата карткою ще обробляється — зачекайте кілька хвилин';
+        [$orderId] = $this->order(1200, 960);
+        [$other] = $this->order(800, 640);
+        $this->money($this->client, 500);
+        $first = CardPayments::create($orderId, $this->client, 700)['fields']['orderReference'];
+        $this->assertRefused(fn() => CardPayments::create($orderId, $this->client, 700), $pending);
+        $this->assertCount(1, $this->payments($orderId));
+        CardPayments::create($other, $this->client, 300);   // інше замовлення — можна
+        $this->assertCount(1, $this->payments($other));
+
+        // Межа вікна: 2 хв 50 с тому — ще чекаємо; 3 хв 10 с тому — уже ні
+        Sql::exec('UPDATE design_wfp_payments SET created = NOW() - INTERVAL 170 SECOND WHERE order_reference = ?', [$first]);
+        $this->assertRefused(fn() => CardPayments::create($orderId, $this->client, 700), $pending);
+        Sql::exec('UPDATE design_wfp_payments SET created = NOW() - INTERVAL 190 SECOND WHERE order_reference = ?', [$first]);
+        $second = CardPayments::create($orderId, $this->client, 700)['fields']['orderReference'];
+        $this->assertCount(2, $this->payments($orderId));
+
+        // Свіжий, але вже Declined (підтвердження прийшло) — не заважає; зарахований — теж
+        Sql::exec("UPDATE design_wfp_payments SET status = 'Declined' WHERE order_reference = ?", [$second]);
+        $third = CardPayments::create($orderId, $this->client, 700)['fields']['orderReference'];
+        Sql::exec("UPDATE design_wfp_payments SET status = 'Approved', credited = 1 WHERE order_reference = ?", [$third]);
+        CardPayments::create($orderId, $this->client, 700);
+        $this->assertCount(4, $this->payments($orderId));
+        $this->assertSame([], $this->transactions());
     }
 
     // ---------- callback ----------
@@ -398,7 +431,7 @@ final class CardPaymentsTest extends TestCase
         $this->assertSame($this->designer, Notify::$sent[0]['customer_id']);
         $this->assertStringContainsString("Клієнт купив макети №$orderId, +960 грн", Notify::$sent[0]['msg']);
 
-        $this->assertSame(['status' => 'Approved', 'result' => 1, 'text' => 'Оплачено карткою'], CardPayments::state($orderId, $this->client, $ref));
+        $this->assertSame(['status' => 'Approved', 'result' => 1, 'text' => 'Оплачено карткою', 'wait' => false], CardPayments::state($orderId, $this->client, $ref));
         $msgs = \Design\Messages::list($offerId);
         $this->assertSame('Клієнт купив макети за 1' . "\u{00A0}" . '200 грн', end($msgs)['text']);
 
@@ -727,7 +760,7 @@ final class CardPaymentsTest extends TestCase
             $row = $this->payment($ref);
             $this->assertSame(['Approved', 1, 2, $reason, (int)$tr[0]['id'], null],
                 [$row['status'], (int)$row['credited'], (int)$row['result'], $row['result_text'], (int)$row['transaction_id'], $row['purchase_id']], $what);
-            $this->assertSame(['status' => 'Approved', 'result' => 2, 'text' => self::PAID_NOT_BOUGHT . $reason],
+            $this->assertSame(['status' => 'Approved', 'result' => 2, 'text' => self::PAID_NOT_BOUGHT . $reason, 'wait' => false],
                 CardPayments::state($orderId, $this->client, $ref), $what);
 
             $this->assertSame([], Notify::$sent, "$what: сповіщення — лише після відповіді");
@@ -800,7 +833,7 @@ final class CardPaymentsTest extends TestCase
         [$ref] = $this->pay($orderId);
         [$otherRef] = $this->pay($other);
 
-        $this->assertSame(['status' => 'New', 'result' => 0, 'text' => 'Платіж обробляється…'], CardPayments::state($orderId, $this->client, $ref));
+        $this->assertSame(['status' => 'New', 'result' => 0, 'text' => 'Платіж обробляється…', 'wait' => true], CardPayments::state($orderId, $this->client, $ref));
         $this->assertNull(CardPayments::state($orderId, $this->designer, $ref), 'чужий клієнт');
         $this->assertNull(CardPayments::state($orderId, $this->client, $otherRef), 'платіж іншого замовлення');
         $this->assertNull(CardPayments::state($other, $this->client, $ref), 'платіж іншого замовлення');
@@ -814,6 +847,6 @@ final class CardPaymentsTest extends TestCase
         // Відмова банку — «не пройшов», без секрету й зайвого
         CardPayments::callback($this->cb($ref, 1200, 'Declined'));
         $s = CardPayments::state($orderId, $this->client, $ref);
-        $this->assertSame(['status' => 'Declined', 'result' => 0, 'text' => 'Платіж не пройшов — гроші не списано'], $s);
+        $this->assertSame(['status' => 'Declined', 'result' => 0, 'text' => 'Платіж не пройшов — гроші не списано', 'wait' => false], $s);
     }
 }

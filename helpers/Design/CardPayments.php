@@ -30,6 +30,8 @@ final class CardPayments
     public const ERR_NO_CARD = 'Вистачає на балансі — оплатіть з балансу';
     public const ERR_CHANGED = 'Сума змінилася';
     public const PAID_NOT_BOUGHT = 'Гроші зараховано на баланс, але покупку не проведено: ';
+    /** state(): підтвердження ще не прийшло (сторінка замовлення опитує стан далі) */
+    public const PROCESSING = 'Платіж обробляється…';
 
     private const APPROVED = 'Approved';
     /** Статуси WayForPay, за яких гроші не списано */
@@ -287,7 +289,7 @@ final class CardPayments
                 $result === self::RESULT_BOUGHT => 'Оплачено карткою',
                 $result === self::RESULT_ON_BALANCE => self::PAID_NOT_BOUGHT . $r['result_text'],
                 (int)$r['credited'] === 0 && in_array($r['status'], self::FAILED, true) => 'Платіж не пройшов — гроші не списано',
-                default => 'Платіж обробляється…',
+                default => self::PROCESSING,
             },
         ];
     }

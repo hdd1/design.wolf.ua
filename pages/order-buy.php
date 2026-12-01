@@ -5,11 +5,12 @@
  * Відповідь 200 — {ok, layouts, count, rev, turn, status_html, balance_text, stage}: панель «Макети» (у куплених — «Завантажити»),
  * «чий хід», статус і баланс («3 800 грн», як у шапці layout) для шапки, stage — новий стан для опитування (Workspace::stage);
  * сповіщення дизайнеру — після відповіді браузеру (Http::respond: api2 без тайм-ауту).
- * Помилка — {error}: 400 відмова купівлі (нестача, ціна змінилася, вже куплено, …) — ще й html свіжого вмісту вікна,
+ * Помилка — {error}: 400 відмова купівлі (нестача, ціна змінилася, вже куплено, …) — ще й html / card_html свіжого вмісту вікна,
  * якщо замовлення досі можна купити; 403 застаріла сесія; 404 не клієнт; 503 замовлення зайняте (замок, взаємоблокування) або
  * 500 — без подробиць (подробиці — у журнал)
  * @var array $params
  */
+use Design\Csrf;
 use Design\Customers;
 use Design\DesignerException;
 use Design\Guard;
@@ -35,7 +36,10 @@ try {
     // Свіжий вміст вікна (сума, баланс, причина) — щоб клієнт побачив, що змінилось, і не оновлював сторінку
     try {
         $quote = Purchases::quote($orderId, $me);
-        if ($quote !== null) $error['html'] = View::fetch('partials/pay-balance', ['quote' => $quote]);
+        if ($quote !== null) {
+            $error['html'] = View::fetch('partials/pay-balance', ['quote' => $quote]);
+            $error['card_html'] = View::fetch('partials/pay-card', ['quote' => $quote, 'orderId' => $orderId, 'csrf' => Csrf::token($me)]);
+        }
     } catch (\Throwable $e2) {
         error_log("design: вікно оплати замовлення $orderId для $me: " . $e2);
     }

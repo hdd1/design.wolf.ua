@@ -9,7 +9,11 @@
 //   відмова без вмісту (купити вже не можна: куплено в іншій вкладці, застаріла сесія) — текст, «Оплатити» лишається вимкненою,
 //   панель перечитується, а закриття вікна перезавантажує сторінку. Збій мережі / 5xx — «Оплатити» знову доступна.
 // - «Купую» вимкнена, поки немає некуплених макетів: стежить за подією 'ws:layouts' панелі (workspace-layouts.js).
-// HTML вкладки — лише з сервера (partials/pay-balance.php, екранований); текст помилок — через textContent.
+// - Етап 6: вкладки «З балансу» / «Visa/Mastercard» перемикаються (стрілки ←/→ теж); вміст вкладки картки — card_html тих самих
+//   відповідей. «Оплатити з балансу» на вкладці картки (data-pay-goto) відкриває «З балансу». «Сплатити Y грн карткою» — звичайна
+//   форма POST /orders/{id}/card (сторінка переходу на WayForPay): поки вміст перечитується — не відправляється, другий натиск —
+//   теж; повернення «Назад» (bfcache) — кнопка знову доступна.
+// HTML вкладок — лише з сервера (partials/pay-balance.php, pay-card.php, екранований); текст помилок — через textContent.
 (function () {
   var ws = window.DesignWs;
   var buyBtn = document.querySelector('[data-ws-buy]');
@@ -17,6 +21,8 @@
   if (!ws || !buyBtn || !modalEl) return;
   var orderId = modalEl.dataset.order;
   var body = modalEl.querySelector('[data-pay-body]');
+  var cardBody = modalEl.querySelector('[data-pay-card]');
+  var tabs = Array.prototype.slice.call(modalEl.querySelectorAll('[data-pay-tab]'));
   var errorBox = modalEl.querySelector('[data-pay-error]');
   var hint = document.querySelector('[data-ws-buy-hint]');
   var loading = false, paying = false, bought = false, stale = false;
@@ -30,17 +36,49 @@
 
   function setLoading(on) {
     loading = on;
-    body.classList.toggle('is-loading', on);
-    body.setAttribute('aria-busy', on ? 'true' : 'false');
+    [body, cardBody].forEach(function (b) {
+      if (!b) return;
+      b.classList.toggle('is-loading', on);
+      b.setAttribute('aria-busy', on ? 'true' : 'false');
+    });
   }
 
-  // Свіжий вміст вкладки «З балансу»
+  // Вміст вкладок з відповіді сервера (html — «З балансу», card_html — «Visa/Mastercard»)
+  function fill(json) {
+    if (json.html) body.innerHTML = json.html;
+    if (cardBody && json.card_html) cardBody.innerHTML = json.card_html;
+  }
+
+  // Вкладка вікна: balance | card
+  function showTab(name, focus) {
+    tabs.forEach(function (t) {
+      var on = t.dataset.payTab === name;
+      t.classList.toggle('active', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+      t.tabIndex = on ? 0 : -1;
+      var panel = document.getElementById(t.getAttribute('aria-controls'));
+      if (panel) panel.hidden = !on;
+      if (on && focus) t.focus();
+    });
+  }
+
+  tabs.forEach(function (t) {
+    t.addEventListener('click', function () { showTab(t.dataset.payTab); });
+    t.addEventListener('keydown', function (e) {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      var i = tabs.indexOf(t) + (e.key === 'ArrowRight' ? 1 : -1);
+      showTab(tabs[(i + tabs.length) % tabs.length].dataset.payTab, true);
+    });
+  });
+
+  // Свіжий вміст обох вкладок
   function refresh() {
     setLoading(true);
     ws.request('GET', '/orders/' + orderId + '/buy', null, function (status, json) {
       setLoading(false);
       if (paying) return;
-      if (status === 200 && json && json.html) { body.innerHTML = json.html; return; }
+      if (status === 200 && json && json.html) { fill(json); return; }
       if (status === 404) { window.location.reload(); return; }
       error(ws.failText(status, json, 'Не вдалося оновити суму — спробуйте ще раз'));
     });
@@ -93,7 +131,7 @@
       }
       error(ws.failText(status, json, 'Не вдалося оплатити — спробуйте ще раз'));
       btn.innerHTML = label;
-      if (json && json.html) { body.innerHTML = json.html; return; }   // свіжа сума / причина
+      if (json && json.html) { fill(json); return; }   // свіжа сума / причина
       if (status >= 400 && status < 500) {
         // Купити вже не можна — повтор безглуздий: панель перечитуємо, сторінку — після закриття вікна
         stale = true;
@@ -106,6 +144,38 @@
   });
 
   modalEl.addEventListener('hidden.bs.modal', function () { if (stale) window.location.reload(); });
+
+  // Вкладка картки: «Оплатити з балансу» / «Перейти до «З балансу»»
+  if (cardBody) {
+    cardBody.addEventListener('click', function (e) {
+      var go = e.target.closest('[data-pay-goto]');
+      if (go) showTab(go.dataset.payGoto, true);
+    });
+    // «Сплатити Y грн карткою»: сума має бути свіжа (не під час перечитування), другий натиск нічого не шле
+    cardBody.addEventListener('submit', function (e) {
+      var form = e.target.closest('[data-pay-card-form]');
+      if (!form) return;
+      if (loading || form.dataset.sending) { e.preventDefault(); return; }
+      form.dataset.sending = '1';
+      var btn = form.querySelector('[data-pay-card-submit]');
+      if (btn) {
+        btn.dataset.label = btn.innerHTML;
+        btn.classList.add('is-sending');
+        btn.setAttribute('aria-disabled', 'true');
+        btn.textContent = 'Переходимо до оплати…';
+      }
+    });
+    window.addEventListener('pageshow', function () {
+      cardBody.querySelectorAll('[data-pay-card-form][data-sending]').forEach(function (form) {
+        delete form.dataset.sending;
+        var btn = form.querySelector('[data-pay-card-submit]');
+        if (!btn) return;
+        btn.classList.remove('is-sending');
+        btn.removeAttribute('aria-disabled');
+        if (btn.dataset.label) btn.innerHTML = btn.dataset.label;
+      });
+    });
+  }
 
   // «Купую» — лише коли є некуплені макети (дизайнер завантажив новий, макет видалено — панель перемальовується опитуванням)
   document.addEventListener('ws:layouts', function (e) {

@@ -28,6 +28,8 @@
  *                           замовлення» під «Купую», form — відкрита форма (partials/order-cancel), reason — введене; null — ні
  * @var ?array{form:bool, text:string, last:?string} $complaint  клієнт може поскаржитися («Куплено», «Доопрацювання»): «Скарга»,
  *                           form — відкрита форма (partials/complaint-form), last — коли надіслано останню («Скаргу надіслано …»)
+ * @var ?array{ref:string, status:string, result:int, text:string, wait:bool} $pay  клієнт повернувся з WayForPay (?pay=):
+ *                           плашка оплати карткою (partials/pay-state); null — ні
  */
 use Design\Chat;
 use Design\OrderStatus;
@@ -42,6 +44,7 @@ $quote = $designer ? null : ($quote ?? null);
 $rework ??= null;
 $orderCancel = $designer ? null : ($orderCancel ?? null);
 $complaint = $designer ? null : ($complaint ?? null);
+$pay = $designer ? null : ($pay ?? null);
 $propose = $designer && !$edit && ($rework['propose'] ?? false);
 $answer = !$designer && ($rework['answer'] ?? false);
 $cancel = !$designer && $quote !== null && ($rework['cancel'] ?? false);
@@ -135,6 +138,9 @@ if ($reworkForm) {
     </div>
     <?php if ($error !== null): ?>
     <div class="alert-d error ws-turn" role="alert"><i class="fal fa-exclamation-circle mt-1"></i><div class="fw-semibold"><?= View::e($error) ?></div></div>
+    <?php endif ?>
+    <?php if ($pay !== null): ?>
+    <?php View::render('partials/pay-state', ['orderId' => $id, 'pay' => $pay]) ?>
     <?php endif ?>
     <div class="alert-d <?= $turn['mine'] ? 'turn' : 'info' ?> ws-turn" data-ws-turn<?= $rework !== null ? ' data-ws-stage="' . View::e($rework['stage']) . '"' : '' ?>>
       <span class="ic"><i class="fal <?= View::e($turn['icon']) ?>" data-ws-turn-icon></i></span>

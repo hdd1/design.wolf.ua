@@ -846,6 +846,15 @@ body.pvv-open{overflow:hidden}
 .pay-free .t{font-weight:700}
 .pay-error[hidden]{display:none}
 [data-pay-submit]{display:inline-flex;align-items:center;justify-content:center;gap:.5rem}
+/* Етап 6: вкладка «Visa/Mastercard», плашка оплати карткою, сторінка переходу на WayForPay */
+.pay-body[hidden]{display:none}
+.pay-body.is-loading [data-pay-card-submit],.pay-body.is-loading [data-pay-goto]{pointer-events:none}
+[data-pay-card-submit],[data-pay-goto]{display:inline-flex;align-items:center;justify-content:center;gap:.5rem}
+.pay-free .ic .fa-check-circle{color:var(--green)}
+.pay-state.error .ic{color:var(--red)}
+.pay-state.error .t{color:var(--red)}
+.pay-state [data-pay-state-sub][hidden]{display:none}
+.pay-redirect form{margin:var(--s-4) 0 var(--s-2)}
 @media (max-width:575px){
   .pay-tab{font-size:.76rem;padding:var(--s-2) .25rem}
   .pay-tab i{font-size:1.1rem}

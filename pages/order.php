@@ -13,11 +13,17 @@
  * ця сторінка, а не форма брифу) і «Скарга» в робочому просторі після купівлі (?form=complaint, POST /orders/{id}/complaint,
  * «Скаргу надіслано {дата}»). Скасоване — «Скасовано: {причина}», бриф, пропозиції й листування лише для читання (без
  * робочого простору: прев'ю й макети видалено з диска).
- * Після помилки POST сторінку рендерить pages/order-update.php (pages/order-rework.php, order-cancel.php, order-complaint.php) з $posted
+ * ?pay={orderReference} — клієнт повернувся з WayForPay (етап 6, returnUrl; POST спершу перенаправляє pages/order-pay-return.php):
+ * свій платіж цього замовлення (CardPayments::state) ще не підтверджено — плашка «Платіж обробляється…» (partials/pay-state) і
+ * опитування стану (assets/js/pay-state.js); куплено — тост «Оплачено карткою»; гроші на балансі без покупки або платіж не
+ * пройшов — плашка з причиною. Чужий / невідомий ref — нічого.
+ * Після помилки POST сторінку рендерить pages/order-update.php (pages/order-rework.php, order-cancel.php, order-complaint.php,
+ * order-card.php) з $posted
  * @var array $params
  * @var ?array{error:string, form?:string, text?:string} $posted  form = cancel | complaint — відкрита форма, text — введене
  */
 use Design\BriefPage;
+use Design\CardPayments;
 use Design\Chat;
 use Design\ChunkUpload;
 use Design\Complaints;
@@ -59,6 +65,10 @@ if ($order['status'] === OrderStatus::DRAFT && !$cancelForm) {
 }
 
 $id = $order['id'];
+// Повернення з WayForPay: стан свого платежу (після помилки POST — ні)
+$payRef = $posted === null ? Http::str($_GET, 'pay') : '';
+$pay = $payRef !== '' ? CardPayments::state($id, $me, $payRef) : null;
+if ($pay !== null) $pay += ['ref' => $payRef, 'wait' => $pay['result'] === CardPayments::RESULT_NONE && $pay['text'] === CardPayments::PROCESSING];
 $cancelled = $order['status'] === OrderStatus::CANCELLED;
 $orderCancel = $canCancel ? ['form' => $cancelForm, 'reason' => ($posted['form'] ?? '') === 'cancel' ? (string)$posted['text'] : ''] : null;
 $complaint = in_array($order['status'], [OrderStatus::PURCHASED, OrderStatus::REWORK], true)
@@ -157,7 +167,13 @@ $toasts = [
     'rework-cancelled' => 'Доопрацювання скасовано',
     'cancelled' => 'Замовлення скасовано — дизайнери отримали сповіщення',
     'complaint' => 'Скаргу надіслано — менеджер Майстерні зв\'яжеться з вами',
+    'card' => 'Оплачено карткою — макети ваші',
 ];
+$toast = $posted === null ? ($toasts[Http::str($_GET, 'done')] ?? null) : null;
+if (($pay['result'] ?? null) === CardPayments::RESULT_BOUGHT) {
+    $toast = $toasts['card'];
+    $pay = null;
+}
 
 $workspace = null;
 if ($ws && $chat !== null && $chat['workspace'] !== null) {
@@ -181,6 +197,7 @@ if ($ws && $chat !== null && $chat['workspace'] !== null) {
         'rework' => Workspace::rework($access['offer'], Messages::ROLE_CLIENT, $reworkOrder),
         'orderCancel' => $orderCancel,
         'complaint' => $complaint,
+        'pay' => $pay,
     ];
 }
 
@@ -191,14 +208,16 @@ View::render('layout', [
         $chat === null => [],
         $chat['workspace'] === null => ['/assets/js/chat.js'],
         default => ['/assets/js/chat.js', '/assets/js/workspace-layouts.js', '/assets/js/workspace.js',
-            ...(($workspace['quote'] ?? null) !== null ? ['/assets/js/workspace-buy.js'] : [])],
+            ...(($workspace['quote'] ?? null) !== null ? ['/assets/js/workspace-buy.js'] : []),
+            ...($workspace !== null && ($pay['wait'] ?? false) ? ['/assets/js/pay-state.js'] : [])],
     },
-    'toast' => $posted === null ? ($toasts[Http::str($_GET, 'done')] ?? null) : null,
+    'toast' => $toast,
     'body' => View::fetch('order', [
         'order' => $order,
         'state' => $state,
         'alert' => $alert,
-        'error' => $posted['error'] ?? null,
+        // Без робочого простору (скасовано, поки платили) — причина оплати карткою замість плашки
+        'error' => $posted['error'] ?? ($workspace === null && $pay !== null && !$pay['wait'] ? $pay['text'] : null),
         'list' => $list,
         'cards' => $cards,
         'chosen' => $chosen,

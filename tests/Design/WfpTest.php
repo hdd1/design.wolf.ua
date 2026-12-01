@@ -1,5 +1,6 @@
 <?php
 
+use Design\Config;
 use Design\Wfp;
 use PHPUnit\Framework\TestCase;
 
@@ -29,6 +30,7 @@ final class WfpTest extends TestCase
     {
         foreach ($this->oldEnv as $k => $v) putenv($v === false ? $k : "$k=$v");
         Wfp::$fallback = null;
+        Config::$devMarker = '/немає-маркера-dev-сервера';
     }
 
     public function test_purchase_signature_matches_docs_example(): void
@@ -202,5 +204,26 @@ final class WfpTest extends TestCase
         }
         $this->expectException(\RuntimeException::class);
         Wfp::answer('DH783023', 1415379863);
+    }
+
+    /** usableMerchant: порожній — виняток; тестовий магазин — лише на dev; бойовий — будь-де */
+    public function test_usable_merchant_refuses_test_shop_outside_dev(): void
+    {
+        Wfp::$fallback = static fn(string $key) => null;
+        Config::$devMarker = __DIR__;                      // dev
+        $this->assertSame(self::TEST_MERCHANT, Wfp::usableMerchant());
+        Config::$devMarker = '/немає-маркера-dev-сервера';   // прод
+        try {
+            Wfp::usableMerchant();
+            $this->fail('очікували RuntimeException');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString(self::TEST_MERCHANT, $e->getMessage());
+        }
+        $this->assertSame(self::TEST_MERCHANT, Wfp::merchant(), 'merchant() сам не перевіряє');
+        putenv('DESIGN_WFP_MERCHANT=design_wolf_ua');
+        $this->assertSame('design_wolf_ua', Wfp::usableMerchant());
+        putenv('DESIGN_WFP_MERCHANT');
+        $this->expectException(\RuntimeException::class);
+        Wfp::usableMerchant();
     }
 }

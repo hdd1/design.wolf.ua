@@ -31,6 +31,7 @@ final class CardPaymentsTest extends TestCase
     private const PAID_NOT_BOUGHT = 'Гроші зараховано на баланс, але покупку не проведено: ';
 
     private array $oldEnv = [];
+    private string $oldMarker = '';
     private string $log = '';
     private string|false $oldLog = false;
 
@@ -43,6 +44,9 @@ final class CardPaymentsTest extends TestCase
         putenv('DESIGN_WFP_MERCHANT=' . self::MERCHANT);
         putenv('DESIGN_WFP_SECRET=' . self::SECRET);
         putenv('DESIGN_WFP_DOMAIN=' . self::DOMAIN);
+        // Тестовий магазин test_merch_n1 дозволено лише на dev (Wfp::usableMerchant) — тут «dev»: каталог-маркер існує
+        $this->oldMarker = Config::$devMarker;
+        Config::$devMarker = __DIR__;
         $this->moneySetUp();
     }
 
@@ -56,6 +60,7 @@ final class CardPaymentsTest extends TestCase
             },
             function (): void {
                 foreach ($this->oldEnv as $k => $v) putenv($v === false ? $k : "$k=$v");
+                Config::$devMarker = $this->oldMarker;
             },
             function (): void {
                 ini_set('error_log', $this->oldLog === false ? '' : $this->oldLog);
@@ -606,6 +611,7 @@ final class CardPaymentsTest extends TestCase
         $data = $this->cb($ref, 700);
 
         $code = 'require ' . var_export(dirname(__DIR__) . '/bootstrap.php', true) . ';'
+            . 'Design\\Config::$devMarker = ' . var_export(__DIR__, true) . ';'   // тестовий магазин — лише на «dev»
             . 'Design\Sql::exec("SET SESSION innodb_lock_wait_timeout = 15");'
             . '$r = Design\CardPayments::callback(json_decode($argv[1], true));'
             . 'echo json_encode(["code" => $r["code"], "body" => $r["body"], "after" => $r["after"] !== null], JSON_UNESCAPED_UNICODE);';
@@ -848,5 +854,191 @@ final class CardPaymentsTest extends TestCase
         CardPayments::callback($this->cb($ref, 1200, 'Declined'));
         $s = CardPayments::state($orderId, $this->client, $ref);
         $this->assertSame(['status' => 'Declined', 'result' => 0, 'text' => 'Платіж не пройшов — гроші не списано', 'wait' => false], $s);
+    }
+
+    // ---------- після фінального рев'ю ----------
+
+    /**
+     * Завислі оплати (sweepStuck): зараховано, result 0, рядок не змінювався довше порогу → result 2 «Технічна помилка…», гроші
+     * на балансі, сповіщення клієнту й куратору; свіжий — не чіпається; замок зайнятий (callback ще працює) — пропуск до
+     * наступного запуску; купівлю, проведену після поповнення, бере як є (result 1, без сповіщень)
+     */
+    public function test_sweep_stuck(): void
+    {
+        $this->money($this->designer, 0);
+        $stuck = function (int $agoMinutes): array {
+            [$orderId] = $this->order(1200, 960);
+            $this->money($this->client, 500);
+            [$ref] = $this->pay($orderId);
+            $this->creditedOnly($ref, 700);
+            $id = (int)$this->payment($ref)['id'];
+            Sql::exec('UPDATE design_wfp_payments SET updated = NOW() - INTERVAL ? MINUTE WHERE id = ?', [$agoMinutes, $id]);
+            return [$orderId, $ref, $id];
+        };
+        [$oldOrder, $oldRef] = $stuck(120);
+        [$freshOrder, $freshRef] = $stuck(10);
+        [$busyOrder, $busyRef, $busyId] = $stuck(120);
+        $trBefore = count($this->transactions());
+        $balance = $this->balance($this->client)['inv_sum'];
+        Notify::$sent = [];
+
+        $other = $this->connection();
+        $this->assertSame(1, (int)$other->query("SELECT GET_LOCK('design_wfp_$busyId', 0)")->fetchColumn());
+        $this->assertSame(1, CardPayments::sweepStuck(60));
+        $other->query("SELECT RELEASE_LOCK('design_wfp_$busyId')");
+
+        $row = $this->payment($oldRef);
+        $this->assertSame(['Approved', 1, 2, CardPayments::STUCK_TEXT, null], [$row['status'], (int)$row['credited'], (int)$row['result'], $row['result_text'], $row['purchase_id']]);
+        $this->assertSame(['status' => 'Approved', 'result' => 2, 'text' => self::PAID_NOT_BOUGHT . CardPayments::STUCK_TEXT, 'wait' => false],
+            CardPayments::state($oldOrder, $this->client, $oldRef));
+        $this->assertSame([0, null], [(int)$this->payment($freshRef)['result'], $this->payment($freshRef)['result_text']], 'свіжий не чіпається');
+        $this->assertSame([0, null], [(int)$this->payment($busyRef)['result'], $this->payment($busyRef)['result_text']], 'замок зайнятий — пропуск');
+        $this->assertSame($balance, $this->balance($this->client)['inv_sum'], 'гроші на балансі');
+        $this->assertCount($trBefore, $this->transactions());
+        $this->assertSame([], $this->purchases($oldOrder));
+
+        $toClient = array_values(array_filter(Notify::$sent, fn($n) => ($n['customer_id'] ?? null) === $this->client));
+        $this->assertCount(1, $toClient);
+        $this->assertStringContainsString(self::PAID_NOT_BOUGHT . CardPayments::STUCK_TEXT, $toClient[0]['msg']);
+        $this->assertStringContainsString("№$oldOrder", $toClient[0]['msg']);
+        $this->assertStringContainsString("№$oldOrder", $toClient[0]['msgSMS']);
+        $curator = (int)Sql::value('SELECT curator_id FROM customers WHERE id = ?', [$this->client]);
+        if ($curator > 0) {
+            $toCurator = array_values(array_filter(Notify::$sent, static fn($n) => ($n['user_id'] ?? null) === $curator));
+            $this->assertCount(1, $toCurator);
+            $this->assertStringContainsString(CardPayments::STUCK_TEXT, $toCurator[0]['msg']);
+            $this->assertStringContainsString("№$oldOrder", $toCurator[0]['msg']);
+        }
+        $this->assertCount($curator > 0 ? 2 : 1, Notify::$sent);
+
+        // Пізній повтор Approved після розбору — лише accept: не купує, не сповіщає
+        $r = CardPayments::callback($this->cb($oldRef, 700));
+        $this->assertAccepted($r, $oldRef);
+        $this->assertNull($r['after']);
+        $this->assertSame([], $this->purchases($oldOrder));
+        $this->assertSame(2, (int)$this->payment($oldRef)['result']);
+
+        // Замок вільний — наступний запуск бере пропущений; розібране вдруге не чіпає
+        Notify::$sent = [];
+        $this->assertSame(1, CardPayments::sweepStuck(60));
+        $this->assertSame(2, (int)$this->payment($busyRef)['result']);
+        $this->assertSame(0, (int)$this->payment($freshRef)['result']);
+        $this->assertSame(0, CardPayments::sweepStuck(60));
+        $this->assertSame(1, CardPayments::sweepStuck(5), 'поріг 5 хв — і «свіжий» (10 хв) уже завислий');
+
+        // Купівля пройшла, а результат не записано — береться як є, без сповіщень
+        [$adoptOrder, $adoptRef] = $stuck(120);
+        $bought = Purchases::buy($adoptOrder, $this->client, 1200, cardFunded: true);
+        Notify::$sent = [];
+        $this->assertSame(1, CardPayments::sweepStuck(60));
+        $row = $this->payment($adoptRef);
+        $this->assertSame([1, $bought['purchase_id'], null], [(int)$row['result'], (int)$row['purchase_id'], $row['result_text']]);
+        $this->assertSame([], Notify::$sent);
+        $this->assertSame(2, (int)$this->payment($oldRef)['result']);
+    }
+
+    /**
+     * Підписаний Refunded / Voided (будь-який не-Approved) для вже зарахованого платежу: гроші не чіпаються (баланс, transaction,
+     * покупка, status Approved, result), у журнал і куратору «повернено/скасовано» — раз на (платіж, статус); клієнту нічого
+     */
+    public function test_reversed_after_credit_alerts_curator_once(): void
+    {
+        [$orderId] = $this->order(1200, 960);
+        $this->money($this->client, 500);
+        $this->money($this->designer, 0);
+        [$ref] = $this->pay($orderId);
+        $this->assertAccepted(CardPayments::callback($this->cb($ref, 700)), $ref);
+        $this->assertSame(1, (int)$this->payment($ref)['result']);
+        $c = $this->balance($this->client);
+        $d = $this->balance($this->designer);
+        $tr = $this->transactions();
+        $purchases = $this->purchases($orderId);
+        $curator = (int)Sql::value('SELECT curator_id FROM customers WHERE id = ?', [$this->client]);
+        $untouched = function () use ($ref, $c, $d, $tr, $purchases, $orderId): void {
+            $this->assertSame($c, $this->balance($this->client));
+            $this->assertSame($d, $this->balance($this->designer));
+            $this->assertSame($tr, $this->transactions());
+            $this->assertSame($purchases, $this->purchases($orderId));
+            $row = $this->payment($ref);
+            $this->assertSame(['Approved', 1, 1], [$row['status'], (int)$row['credited'], (int)$row['result']]);
+        };
+
+        foreach (['Refunded', 'Voided'] as $status) {
+            Notify::$sent = [];
+            $r = CardPayments::callback($this->cb($ref, 700, $status));
+            $this->assertAccepted($r, $ref);
+            $untouched();
+            $this->assertSame([], Notify::$sent, 'сповіщення — лише після відповіді');
+            $this->assertInstanceOf(\Closure::class, $r['after'], $status);
+            ($r['after'])();
+            if ($curator > 0) {
+                $this->assertCount(1, Notify::$sent);
+                $this->assertSame($curator, Notify::$sent[0]['user_id'] ?? null);
+                $this->assertStringContainsString("Оплату карткою №$orderId повернено/скасовано в WayForPay після зарахування — перевірте баланс клієнта",
+                    Notify::$sent[0]['msg']);
+                $this->assertStringContainsString($status, Notify::$sent[0]['msg']);
+                $this->assertStringContainsString("№$orderId", Notify::$sent[0]['msgSMS']);
+            } else {
+                $this->assertSame([], Notify::$sent);
+            }
+            $this->assertStringContainsString("платіж $ref", (string)file_get_contents($this->log));
+            $this->assertStringContainsString("статус $status", (string)file_get_contents($this->log));
+            $this->assertSame($status, json_decode($this->payment($ref)['raw'], true)['transactionStatus']);
+
+            // Той самий статус удруге — без сповіщення
+            $again = CardPayments::callback($this->cb($ref, 700, $status));
+            $this->assertAccepted($again, $ref);
+            $this->assertNull($again['after'], "$status удруге");
+            $untouched();
+        }
+
+        // Approved-повтор між ними не скидає відмітки: Refunded утретє — теж тихо
+        $this->assertNull(CardPayments::callback($this->cb($ref, 700))['after']);
+        $this->assertSame(['Refunded', 'Voided'], json_decode($this->payment($ref)['raw'], true)['design_alerted']);
+        $this->assertNull(CardPayments::callback($this->cb($ref, 700, 'Refunded'))['after']);
+        $untouched();
+        $this->assertSame(1, substr_count((string)file_get_contents($this->log), 'статус Refunded'));
+    }
+
+    /**
+     * Тестовий магазин test_merch_n1 не на dev — помилка конфігурації: підтвердження — 503 без змін (як без секрету), create()
+     * — RuntimeException (сторінка — загальний текст), платежу немає. На dev — працює
+     */
+    public function test_test_merchant_refused_outside_dev(): void
+    {
+        [$orderId] = $this->order(1200, 960);
+        $this->money($this->client, 500);
+        $this->money($this->designer, 0);
+        [$ref] = $this->pay($orderId);
+        $before = $this->payment($ref);
+        $c = $this->balance($this->client);
+        $d = $this->balance($this->designer);
+
+        Config::$devMarker = '/немає-маркера-dev-сервера';   // «прод»
+        $this->assertFalse(Config::isDev());
+        $r = CardPayments::callback($this->cb($ref, 700));
+        $this->assertSame(503, $r['code']);
+        $this->assertSame(['error' => 'Оплату карткою не налаштовано'], $r['body']);
+        $this->assertNull($r['after']);
+        $this->assertUntouched($ref, $before, $c, $d);
+        $this->assertStringContainsString('Тестовий магазин WayForPay', (string)file_get_contents($this->log));
+
+        [$second] = $this->order(1200, 960);
+        try {
+            CardPayments::create($second, $this->client, 700);
+            $this->fail('очікували RuntimeException');
+        } catch (\RuntimeException $e) {
+            $this->assertNotInstanceOf(\Design\DesignerException::class, $e);
+        }
+        $this->assertSame([], $this->payments($second));
+
+        // Бойовий магазин на проді — можна
+        putenv('DESIGN_WFP_MERCHANT=design_wolf_ua');
+        $this->assertSame('design_wolf_ua', Wfp::usableMerchant());
+        putenv('DESIGN_WFP_MERCHANT=' . self::MERCHANT);
+
+        Config::$devMarker = __DIR__;   // dev — те саме підтвердження проходить
+        $this->assertAccepted(CardPayments::callback($this->cb($ref, 700)), $ref);
+        $this->assertSame(1, (int)$this->payment($ref)['result']);
     }
 }

@@ -12,10 +12,28 @@ final class Wfp
     /** Запасне джерело конфігурації (тести підміняють); null — \CdnConfig::get з cdn.wolf.ua/.env.php */
     public static ?\Closure $fallback = null;
 
+    /** Тестовий магазин WayForPay («Тестові реквізити», https://wiki.wayforpay.com/view/852472) — лише для dev */
+    public const TEST_MERCHANT = 'test_merch_n1';
+
     /** merchantAccount: env DESIGN_WFP_MERCHANT, інакше design_wfp_merchant */
     public static function merchant(): string
     {
         return self::conf('DESIGN_WFP_MERCHANT', 'design_wfp_merchant');
+    }
+
+    /**
+     * merchant() для платежу й підтвердження: порожній — магазин не налаштовано; тестовий магазин не на dev (Config::isDev) —
+     * помилка конфігурації (на проді гроші «тестового» магазину не справжні — зараховувати за ними не можна)
+     * @throws \RuntimeException
+     */
+    public static function usableMerchant(): string
+    {
+        $merchant = self::merchant();
+        if ($merchant === '') throw new \RuntimeException('Магазин WayForPay не налаштовано (design_wfp_merchant)');
+        if ($merchant === self::TEST_MERCHANT && !Config::isDev()) {
+            throw new \RuntimeException('Тестовий магазин WayForPay ' . self::TEST_MERCHANT . ' не на dev — перевірте design_wfp_merchant');
+        }
+        return $merchant;
     }
 
     /** Секретний ключ магазину: env DESIGN_WFP_SECRET, інакше design_wfp_secret. Порожній — виняток (підпис порожнім ключем підробляється) */

@@ -36,7 +36,18 @@ final class CardPayments
     /** state(): підтвердження ще не прийшло (сторінка замовлення опитує стан далі) */
     public const PROCESSING = 'Платіж обробляється…';
 
+    /** sweepStuck(): result_text завислої оплати */
+    public const STUCK_TEXT = 'Технічна помилка — гроші зараховано на баланс, зверніться до менеджера';
+
     private const APPROVED = 'Approved';
+    /**
+     * Статуси, що після зарахування — лише пізнє / не за порядком підтвердження іншої спроби тієї ж сторінки оплати (невдала,
+     * прострочена, ще в процесі), а не повернення грошей: тільки raw. Решта не-Approved (Refunded, Voided, RefundInProcessing,
+     * невідомі) — куратору
+     */
+    private const NOT_REVERSAL = ['New', 'InProcessing', 'WaitingAuthComplete', 'Pending', 'Declined', 'Expired'];
+    /** Ключ у raw зарахованого платежу: статуси після зарахування, про які куратора вже сповіщено (переноситься з raw у raw) */
+    private const ALERTED = 'design_alerted';
     /** Статуси WayForPay, за яких гроші не списано */
     private const FAILED = ['Declined', 'Expired', 'Voided'];
 
@@ -57,7 +68,7 @@ final class CardPayments
      * списки), amount — рівно той рядок, що підписано
      * @return array{action:string, fields:array<string, string|list<string>>}
      * @throws DesignerException
-     * @throws \RuntimeException магазин не налаштовано (немає merchant / domain / секрету)
+     * @throws \RuntimeException магазин не налаштовано (немає merchant / domain / секрету; тестовий магазин не на dev)
      */
     public static function create(int $orderId, int $customerId, int $expectedCard): array
     {
@@ -76,10 +87,10 @@ final class CardPayments
                                AND created > NOW() - INTERVAL " . self::PENDING_MINUTES . ' MINUTE LIMIT 1', [$orderId, $customerId]);
         if ($pending !== null) throw new DesignerException(self::ERR_PENDING);
 
-        $merchant = Wfp::merchant();
+        $merchant = Wfp::usableMerchant();   // порожній або тестовий не на dev — виняток до запису платежу
         $domain = Wfp::domain();
         Wfp::secret();   // немає — виняток до запису платежу
-        if ($merchant === '' || $domain === '') throw new \RuntimeException('Магазин WayForPay не налаштовано (design_wfp_merchant / design_wfp_domain)');
+        if ($domain === '') throw new \RuntimeException('Магазин WayForPay не налаштовано (design_wfp_domain)');
 
         $y = $q['card'];
         $pdo = Sql::pdo();
@@ -123,19 +134,22 @@ final class CardPayments
 
     /**
      * Підтвердження serviceUrl (JSON WayForPay, уже розкодований). Підпис, магазин, orderReference, сума й валюта не ті — 400,
-     * нічого не змінено (і в журнал). Немає секрету чи merchant у конфігурації — 503, нічого не змінено (WayForPay повторить).
+     * нічого не змінено (і в журнал). Немає секрету чи merchant у конфігурації (або тестовий магазин не на dev) — 503, нічого не
+     * змінено (WayForPay повторить).
      * Справжнє — raw записується (status — лише до зарахування: зарахований платіж лишається Approved), відповідь — підписаний
      * accept (і для Declined, і для повтору). Approved уперше — зарахування (боржник — result 2 тут же, у тій самій транзакції),
      * потім купівля: result 1 (purchase_id) або 2 (result_text — причина; гроші на балансі). Повтор Approved, коли зараховано, а
-     * result ще 0 (попередній виклик упав після коммиту), доводить купівлю. Технічний збій купівлі — 500, result 0 (повторить)
+     * result ще 0 (попередній виклик упав після коммиту), доводить купівлю. Технічний збій купівлі — 500, result 0 (повторить;
+     * перестав повторювати — sweepStuck). Повернення (Refunded, Voided… — не-Approved поза NOT_REVERSAL) для вже зарахованого
+     * платежу — гроші не чіпаються, error_log і куратору «повернено/скасовано» — один раз на (платіж, статус): відмічені статуси —
+     * ключ ALERTED у raw
      * @return array{code:int, body:array, after:?\Closure}
      */
     public static function callback(array $d): array
     {
         try {
             $valid = Wfp::callbackValid($d);
-            $merchant = Wfp::merchant();
-            if ($merchant === '') throw new \RuntimeException('Магазин WayForPay не налаштовано (design_wfp_merchant)');
+            $merchant = Wfp::usableMerchant();
         } catch (\RuntimeException $e) {
             error_log('Design\\CardPayments: підтвердження WayForPay не перевірити — ' . $e->getMessage());
             return ['code' => 503, 'body' => ['error' => 'Оплату карткою не налаштовано'], 'after' => null];
@@ -157,21 +171,32 @@ final class CardPayments
         $customerId = (int)$p['customer_id'];
         $y = (int)$p['amount'];
         $lock = 'design_wfp_' . $id;
-        $raw = json_encode($d, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+        $json = static fn(array $v): string => (string)json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+        unset($d[self::ALERTED]);   // службовий ключ raw — лише наш
+        $raw = $json($d);
 
         // 1–3. Замок платежу, запис; Approved і ще не зараховано — поповнення балансу й рядок transaction (боржник — і result 2)
         $creditedNow = false;
         $debtor = false;
         $wasNegative = null;   // inv_sum < 0 до поповнення (cardFunded для buy); null — відомо лише з повтору
         $buy = false;          // купівлю веде цей виклик (тримає іменований замок $lock)
+        $alert = false;        // не-Approved після зарахування — куратору (вперше для цього статусу)
         $pdo = Sql::pdo();
         $pdo->beginTransaction();
         try {
-            $row = Sql::one('SELECT credited, result FROM design_wfp_payments WHERE id = ? FOR UPDATE', [$id]);
+            $row = Sql::one('SELECT credited, result, raw FROM design_wfp_payments WHERE id = ? FOR UPDATE', [$id]);
             if (self::$afterLock !== null) (self::$afterLock)($id);
             if ((int)$row['credited'] === 1) {
-                // Зарахований платіж статус не знижує (пізній / не за порядком Declined тощо) — лише raw
-                Sql::exec('UPDATE design_wfp_payments SET raw = ? WHERE id = ?', [$raw, $id]);
+                // Зарахований платіж статус не знижує (пізній / не за порядком Declined, Refunded тощо) — лише raw; гроші не чіпаються.
+                // Повернення (не-Approved поза NOT_REVERSAL) — куратору перевірити баланс, раз на статус: відмічені статуси переносяться з попереднього raw
+                $prev = json_decode((string)$row['raw'], true);
+                $alerted = is_array($prev) && is_array($prev[self::ALERTED] ?? null)
+                    ? array_values(array_filter($prev[self::ALERTED], 'is_string')) : [];
+                if ($status !== self::APPROVED && !in_array($status, self::NOT_REVERSAL, true) && !in_array($status, $alerted, true)) {
+                    $alerted[] = $status;
+                    $alert = true;
+                }
+                Sql::exec('UPDATE design_wfp_payments SET raw = ? WHERE id = ?', [$alerted ? $json($d + [self::ALERTED => $alerted]) : $raw, $id]);
                 $buy = $status === self::APPROVED && (int)$row['result'] === self::RESULT_NONE;
             } else {
                 Sql::exec('UPDATE design_wfp_payments SET status = ?, raw = ? WHERE id = ?', [$status, $raw, $id]);
@@ -213,6 +238,12 @@ final class CardPayments
             return ['code' => 200, 'body' => Wfp::answer($ref, time()),
                 'after' => static fn() => self::notifyOnBalance($orderId, $customerId, $y, Purchases::DEBTOR_TEXT)];
         }
+        if ($alert) {
+            error_log('Design\\CardPayments: платіж ' . $ref . ' (замовлення №' . $orderId . ', клієнт ' . $customerId . ', ' . $y
+                . ' грн) після зарахування отримав статус ' . $status . ' — гроші на балансі не змінено, сповіщено куратора');
+            return ['code' => 200, 'body' => Wfp::answer($ref, time()),
+                'after' => static fn() => self::notifyReversed($orderId, $customerId, $y, $ref, $status)];
+        }
         if (!$buy) return ['code' => 200, 'body' => Wfp::answer($ref, time()), 'after' => null];
         try {
             return self::purchase($id, $ref, $orderId, $customerId, $y, (int)$p['price_client'], $wasNegative);
@@ -233,8 +264,7 @@ final class CardPayments
         $cur = Sql::one('SELECT result, transaction_id FROM design_wfp_payments WHERE id = ?', [$id]);
         if ((int)$cur['result'] !== self::RESULT_NONE) return $accept(null);
 
-        $adopt = Sql::value('SELECT id FROM design_purchases WHERE order_id = ? AND payer_id = ? AND status = ? AND transaction_client_id > ?
-                             ORDER BY id LIMIT 1', [$orderId, $customerId, Purchases::STATUS_DONE, (int)$cur['transaction_id']]);
+        $adopt = self::adoptable($orderId, $customerId, (int)$cur['transaction_id']);
         if ($adopt !== null) {
             Sql::exec('UPDATE design_wfp_payments SET result = ?, result_text = NULL, purchase_id = ? WHERE id = ? AND result = 0',
                 [self::RESULT_BOUGHT, (int)$adopt, $id]);
@@ -266,6 +296,63 @@ final class CardPayments
             return ['code' => 500, 'body' => ['error' => 'Тимчасова помилка'], 'after' => $bought !== null ? $after : null];
         }
         return $accept($after);
+    }
+
+    /** Купівля цього замовлення цим клієнтом, проведена вже після рядка поповнення $transactionId (результат платежу не записано) */
+    private static function adoptable(int $orderId, int $customerId, int $transactionId): ?int
+    {
+        $id = Sql::value('SELECT id FROM design_purchases WHERE order_id = ? AND payer_id = ? AND status = ? AND transaction_client_id > ?
+                          ORDER BY id LIMIT 1', [$orderId, $customerId, Purchases::STATUS_DONE, $transactionId]);
+        return $id === null ? null : (int)$id;
+    }
+
+    /**
+     * Крон (щогодини — cron/design_deadline.php у wolf.ua): завислі оплати — зараховано, а результату купівлі немає (credited = 1,
+     * result = 0) і рядок не змінювався $minutes хв: технічний збій купівлі, а WayForPay перестав повторювати. Під тим самим
+     * замком GET_LOCK('design_wfp_{id}', 0), що й купівля в callback() (зайнятий — пропуск до наступного запуску), рядок
+     * перечитується FOR UPDATE; досі завис — купівля, проведена після поповнення, береться як є (result 1, без сповіщень), інакше
+     * result 2 «Технічна помилка…»: гроші лишаються на балансі, сповіщення клієнту й куратору. Купівлю сам не повторює.
+     * Збій одного рядка — у журнал, решта йде далі. Повертає кількість розібраних рядків
+     */
+    public static function sweepStuck(int $minutes = 60): int
+    {
+        $stuck = 'credited = 1 AND result = ' . self::RESULT_NONE . ' AND updated < NOW() - INTERVAL ' . max(1, $minutes) . ' MINUTE';
+        $done = 0;
+        foreach (Sql::all("SELECT id FROM design_wfp_payments WHERE $stuck ORDER BY id") as $c) {
+            $id = (int)$c['id'];
+            $lock = 'design_wfp_' . $id;
+            if ((int)Sql::value('SELECT GET_LOCK(?, 0)', [$lock]) !== 1) continue;
+            $p = null;
+            $adopt = null;
+            $pdo = Sql::pdo();
+            try {
+                $pdo->beginTransaction();
+                $p = Sql::one("SELECT order_id, customer_id, amount, order_reference, transaction_id FROM design_wfp_payments
+                               WHERE id = ? AND $stuck FOR UPDATE", [$id]);
+                if ($p !== null) {
+                    $adopt = self::adoptable((int)$p['order_id'], (int)$p['customer_id'], (int)$p['transaction_id']);
+                    Sql::exec('UPDATE design_wfp_payments SET result = ?, result_text = ?, purchase_id = ? WHERE id = ?',
+                        $adopt !== null ? [self::RESULT_BOUGHT, null, $adopt, $id] : [self::RESULT_ON_BALANCE, self::STUCK_TEXT, null, $id]);
+                }
+                $pdo->commit();
+            } catch (\Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                error_log('Design\\CardPayments: завислий платіж #' . $id . ' не розібрано: ' . $e);
+                $p = null;
+            } finally {
+                self::release($lock);
+            }
+            if ($p === null) continue;
+            $done++;
+            $ref = (string)$p['order_reference'];
+            if ($adopt !== null) {
+                error_log('Design\\CardPayments: завислий платіж ' . $ref . ' — купівлю #' . $adopt . ' уже проведено після поповнення, результат дописано');
+                continue;
+            }
+            error_log('Design\\CardPayments: завислий платіж ' . $ref . ' — купівлю не проведено, гроші на балансі (result 2), сповіщено клієнта й куратора');
+            self::notifyOnBalance((int)$p['order_id'], (int)$p['customer_id'], (int)$p['amount'], self::STUCK_TEXT);
+        }
+        return $done;
     }
 
     private static function release(string $lock): void
@@ -321,6 +408,16 @@ final class CardPayments
             'Майстерня дизайну: клієнт ' . $client . ' (id ' . $customerId . ') оплатив карткою ' . self::money($y) . ' грн за замовлення №'
             . $orderId . '. ' . self::PAID_NOT_BOUGHT . $reason . $time,
             'Майстерня дизайну: оплата карткою №' . $orderId . ' на балансі, покупку не проведено. design.wolf.ua');
+    }
+
+    /** Куратору: зарахований платіж WayForPay повернено / скасовано (не-Approved після зарахування; after з callback()) */
+    private static function notifyReversed(int $orderId, int $customerId, int $y, string $ref, string $status): void
+    {
+        $client = Customers::header($customerId)['name'] ?? 'Клієнт';
+        Notify::curator($customerId,
+            'Майстерня дизайну: Оплату карткою №' . $orderId . ' повернено/скасовано в WayForPay після зарахування — перевірте баланс клієнта '
+            . $client . ' (id ' . $customerId . '). Статус ' . $status . ', ' . self::money($y) . ' грн, ' . $ref . ' (' . date('d.m H:i') . ')',
+            'Майстерня дизайну: оплату карткою №' . $orderId . ' повернено/скасовано після зарахування — перевірте баланс клієнта. design.wolf.ua');
     }
 
     /** Ім'я й телефон клієнта для сторінки оплати — лише ті, що є (телефон — 380XXXXXXXXX) */

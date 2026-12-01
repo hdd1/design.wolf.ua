@@ -630,4 +630,45 @@ final class CardHttpTest extends TestCase
             @unlink($log);
         }
     }
+
+    /**
+     * Сторінка замовлення з ?pay=, а стан платежу не прочитати (збій БД; tests/fixtures/order-page-state-fails.php під
+     * вбудованим `php -S`) — 200 без плашки оплати, а не 500; подробиці — лише в журналі
+     */
+    public function test_order_page_survives_state_failure(): void
+    {
+        [$orderId] = $this->order(1200, 960);
+        $sock = stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int)substr(strrchr(stream_socket_get_name($sock, false), ':'), 1);
+        fclose($sock);
+        $log = (string)tempnam(sys_get_temp_dir(), 'ordst');
+        $root = dirname(__DIR__, 2);
+        $proc = proc_open(['php', '-d', 'error_log=' . $log, '-d', 'log_errors=1', '-d', 'display_errors=0', '-S', "127.0.0.1:$port",
+            $root . '/tests/fixtures/order-page-state-fails.php'], [1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, $root);
+        try {
+            $ref = 'design-' . $orderId . '-999999';
+            $out = false;
+            $code = 0;
+            for ($i = 0; $i < 50 && $out === false; $i++) {
+                usleep(100000);
+                $ch = curl_init("http://127.0.0.1:$port/orders/$orderId/?pay=" . rawurlencode($ref));
+                curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_USERAGENT => self::UA,
+                    CURLOPT_HTTPHEADER => ['Cookie: ' . self::cookie($this->client)], CURLOPT_TIMEOUT => 20]);
+                $out = curl_exec($ch);
+                $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+                curl_close($ch);
+            }
+            $this->assertSame(200, $code, mb_substr((string)$out, 0, 500));
+            $this->assertStringContainsString('№' . $orderId, self::text((string)$out));
+            $this->assertStringNotContainsString('data-pay-state', (string)$out);
+            $this->assertStringNotContainsString('PDOException', (string)$out);
+            usleep(200000);
+            $this->assertStringContainsString('стан оплати карткою "' . $ref . '" замовлення ' . $orderId, (string)file_get_contents($log));
+        } finally {
+            proc_terminate($proc);
+            proc_close($proc);
+            @unlink($log);
+        }
+        $this->assertSame(['id', 'order_id'], array_slice(array_column(Sql::all('SHOW COLUMNS FROM design_wfp_payments'), 'Field'), 0, 2), 'справжня таблиця на місці');
+    }
 }

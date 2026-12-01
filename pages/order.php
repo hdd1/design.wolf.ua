@@ -68,7 +68,15 @@ if ($order['status'] === OrderStatus::DRAFT && !$cancelForm) {
 $id = $order['id'];
 // Повернення з WayForPay: стан свого платежу (після помилки POST — ні)
 $payRef = $posted === null ? Http::str($_GET, 'pay') : '';
-$pay = $payRef !== '' ? CardPayments::state($id, $me, $payRef) : null;
+$pay = null;
+if ($payRef !== '') {
+    try {
+        $pay = CardPayments::state($id, $me, $payRef);
+    } catch (\Throwable $e) {
+        // Збій БД не ламає сторінку замовлення — лише без плашки оплати
+        error_log('design: стан оплати карткою ' . json_encode(mb_substr($payRef, 0, 64), JSON_UNESCAPED_UNICODE) . " замовлення $id для $me не прочитано: " . $e);
+    }
+}
 if ($pay !== null) $pay['ref'] = $payRef;
 $cancelled = $order['status'] === OrderStatus::CANCELLED;
 $orderCancel = $canCancel ? ['form' => $cancelForm, 'reason' => ($posted['form'] ?? '') === 'cancel' ? (string)$posted['text'] : ''] : null;

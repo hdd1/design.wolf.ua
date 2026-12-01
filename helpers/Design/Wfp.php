@@ -1,0 +1,92 @@
+<?php
+
+namespace Design;
+
+/**
+ * WayForPay: конфігурація магазину і підписи (HMAC-MD5 секретним ключем, поля через «;», UTF-8).
+ * Документація: https://wiki.wayforpay.com/ru/view/852102 (Purchase, serviceUrl, відповідь на serviceUrl).
+ * Секрет — лише тут, для підпису; ніколи не виводиться в HTML/JSON/журнал.
+ */
+final class Wfp
+{
+    /** Запасне джерело конфігурації (тести підміняють); null — \CdnConfig::get з cdn.wolf.ua/.env.php */
+    public static ?\Closure $fallback = null;
+
+    /** merchantAccount: env DESIGN_WFP_MERCHANT, інакше design_wfp_merchant */
+    public static function merchant(): string
+    {
+        return self::conf('DESIGN_WFP_MERCHANT', 'design_wfp_merchant');
+    }
+
+    /** Секретний ключ магазину: env DESIGN_WFP_SECRET, інакше design_wfp_secret. Порожній — виняток (підпис порожнім ключем підробляється) */
+    public static function secret(): string
+    {
+        $secret = self::conf('DESIGN_WFP_SECRET', 'design_wfp_secret');
+        if ($secret === '') throw new \RuntimeException('Секретний ключ WayForPay не налаштовано (design_wfp_secret)');
+        return $secret;
+    }
+
+    /** merchantDomainName: env DESIGN_WFP_DOMAIN, інакше design_wfp_domain */
+    public static function domain(): string
+    {
+        return self::conf('DESIGN_WFP_DOMAIN', 'design_wfp_domain');
+    }
+
+    /**
+     * merchantSignature форми Purchase: merchantAccount;merchantDomainName;orderReference;orderDate;amount;currency;
+     * productName[0..n];productCount[0..n];productPrice[0..n]. Значення — рядками, як у формі.
+     */
+    public static function purchaseSignature(array $f): string
+    {
+        $parts = [
+            $f['merchantAccount'] ?? '',
+            $f['merchantDomainName'] ?? '',
+            $f['orderReference'] ?? '',
+            $f['orderDate'] ?? '',
+            $f['amount'] ?? '',
+            $f['currency'] ?? '',
+        ];
+        foreach (['productName', 'productCount', 'productPrice'] as $k) {
+            foreach ((array)($f[$k] ?? []) as $v) $parts[] = $v;
+        }
+        return self::sign($parts);
+    }
+
+    /** Підпис запиту serviceUrl: merchantAccount;orderReference;amount;currency;authCode;cardPan;transactionStatus;reasonCode */
+    public static function callbackValid(array $d): bool
+    {
+        $given = $d['merchantSignature'] ?? null;
+        if (!is_string($given) || $given === '') return false;
+        $parts = [];
+        foreach (['merchantAccount', 'orderReference', 'amount', 'currency', 'authCode', 'cardPan', 'transactionStatus', 'reasonCode'] as $k) {
+            $v = $d[$k] ?? '';
+            if (!is_scalar($v)) return false;
+            $parts[] = $v;
+        }
+        return hash_equals(self::sign($parts), strtolower($given));
+    }
+
+    /** Відповідь на serviceUrl: {orderReference, status: accept, time, signature(orderReference;status;time)} */
+    public static function answer(string $orderReference, int $time): array
+    {
+        return [
+            'orderReference' => $orderReference,
+            'status' => 'accept',
+            'time' => $time,
+            'signature' => self::sign([$orderReference, 'accept', $time]),
+        ];
+    }
+
+    private static function sign(array $parts): string
+    {
+        return hash_hmac('md5', implode(';', array_map('strval', $parts)), self::secret());
+    }
+
+    private static function conf(string $env, string $key): string
+    {
+        $v = getenv($env);
+        if ($v !== false && $v !== '') return $v;
+        $v = self::$fallback !== null ? (self::$fallback)($key) : \CdnConfig::get($key);
+        return is_scalar($v) ? trim((string)$v) : '';
+    }
+}

@@ -123,4 +123,51 @@ final class SchemaTest extends TestCase
         $this->assertSame('YES', $nullable('design_files', 'cloud_error'));
         $this->assertSame('1', (string)Sql::value("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = 'design_files' AND index_name = 'idx_cloud_status'"));
     }
+
+    public function test_stage6_tables(): void
+    {
+        $col = fn(string $c) => (string)Sql::value("SELECT column_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'design_wfp_payments' AND column_name = ?", [$c]);
+        $nullable = fn(string $c) => (string)Sql::value("SELECT is_nullable FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'design_wfp_payments' AND column_name = ?", [$c]);
+        $default = fn(string $c) => Sql::value("SELECT column_default FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'design_wfp_payments' AND column_name = ?", [$c]);
+        $ordersId = (string)Sql::value("SELECT column_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'design_orders' AND column_name = 'id'");
+        $purchasesId = (string)Sql::value("SELECT column_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'design_purchases' AND column_name = 'id'");
+
+        $this->assertStringStartsWith('utf8mb4', (string)Sql::value(
+            "SELECT table_collation FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'design_wfp_payments'"));
+        $this->assertSame('InnoDB', Sql::value("SELECT engine FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'design_wfp_payments'"));
+
+        $this->assertSame($ordersId, $col('order_id'));
+        $this->assertSame('int', $col('customer_id'));
+        $this->assertSame('varchar(64)', $col('order_reference'));
+        $this->assertSame('int', $col('amount'));
+        $this->assertSame('int', $col('price_client'));
+        $this->assertSame('varchar(32)', $col('status'));
+        $this->assertSame('New', $default('status'));
+        foreach (['credited', 'result'] as $c) {
+            $this->assertSame('tinyint', $col($c), $c);
+            $this->assertSame('0', $default($c), $c);
+            $this->assertSame('NO', $nullable($c), $c);
+        }
+        $this->assertSame('varchar(255)', $col('result_text'));
+        $this->assertSame('int', $col('transaction_id'));
+        $this->assertSame($purchasesId, $col('purchase_id'));
+        $this->assertSame('json', $col('raw'));
+        foreach (['result_text', 'transaction_id', 'purchase_id', 'raw'] as $c) {
+            $this->assertSame('YES', $nullable($c), $c);
+        }
+        foreach (['order_id', 'customer_id', 'order_reference', 'amount', 'price_client', 'status', 'created', 'updated'] as $c) {
+            $this->assertSame('NO', $nullable($c), $c);
+        }
+        $this->assertSame('datetime', $col('created'));
+        $this->assertSame('datetime', $col('updated'));
+        $this->assertStringContainsStringIgnoringCase('on update CURRENT_TIMESTAMP', (string)Sql::value(
+            "SELECT extra FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'design_wfp_payments' AND column_name = 'updated'"));
+
+        $index = fn(string $name, int $nonUnique) => (string)Sql::value(
+            "SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = 'design_wfp_payments' AND index_name = ? AND non_unique = ?", [$name, $nonUnique]);
+        $this->assertSame('id', $index('PRIMARY', 0));
+        $this->assertSame('order_reference', $index('uq_order_reference', 0));
+        $this->assertSame('order_id', $index('idx_order', 1));
+        $this->assertSame('customer_id', $index('idx_customer', 1));
+    }
 }

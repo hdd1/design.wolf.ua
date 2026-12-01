@@ -63,6 +63,7 @@ final class Purchases
         // Вниз до гривні: показаний залишок не суперечить can (799,50 при P = 800 → 799, «Не вистачає 1 грн»)
         $balance = (int)floor(self::cents($c['inv_sum']) / 100);
         $reason = self::refusal($newLayouts, $c, $p);
+        $debtor = self::debtor($c);
 
         return [
             'amount_client' => $p,
@@ -76,7 +77,7 @@ final class Purchases
             'reason' => $reason,
             'new_layouts' => $newLayouts,
             'card' => max(0, $p - max($balance, 0)),
-            'debtor' => $debtor = self::debtor($c),
+            'debtor' => $debtor,
             'debtor_text' => $debtor ? self::DEBTOR_TEXT : '',
         ];
     }
@@ -94,10 +95,10 @@ final class Purchases
     /**
      * Проведення купівлі (спека «Оплата з балансу», кроки 1–7) однією транзакцією. expectedAmount — сума, яку клієнт бачив
      * у вікні: інша → «Ціна змінилася», нічого не списано. Будь-яка відмова — DesignerException і повний відкат.
-     * cardFunded (етап 6, CardPayments::callback) — купівля одразу після зарахування оплати карткою: перевірки ті самі, але
-     * початий овердрафт (overdraft_start) не перезапускається. Карткою клієнт доплатив рівно недостачу реальних грошей, тож у
-     * мінус після купівлі він іде лише тоді, коли був у мінусі й до картки — це той самий овердрафт, а не новий; дати немає —
-     * як завжди, від сьогодні
+     * cardFunded (етап 6, CardPayments::callback) — купівля одразу після зарахування оплати карткою, і клієнт був у мінусі ДО
+     * поповнення: перевірки ті самі, але почата дата овердрафту (overdraft_start) не перезапускається — це той самий овердрафт
+     * (inv_sum тут уже з поповненням, тож правило «був ≥ 0 → від сьогодні» його б перезапустило); дати немає — як завжди, від
+     * сьогодні. Був ≥ 0 до картки — CardPayments передає false: правило етапу 5
      * @return array{purchase_id:int, amount_client:int, amount_designer:int, designer_id:int}
      * @throws DesignerException
      */
@@ -146,7 +147,7 @@ final class Purchases
                     throw new DesignerException(self::short($payer, $p));
                 }
                 // 5. Уперше пішов у мінус (був ≥ 0 або дату не почато) — овердрафт від сьогодні, термін 30 днів, якщо не задано.
-                // Оплата карткою: inv_sum тут — уже з поповненням, тож «був ≥ 0» не означає «не був у мінусі» — почату дату не чіпаємо
+                // Оплата карткою з мінуса (cardFunded): inv_sum тут — уже з поповненням, «був ≥ 0» хибне — почату дату не чіпаємо
                 $started = self::date($payer['overdraft_start']) !== null;
                 $wasNegative = $started && ($cardFunded || (float)$payer['inv_sum'] < 0);
                 if (!$wasNegative) {

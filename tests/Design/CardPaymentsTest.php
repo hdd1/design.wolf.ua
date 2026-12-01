@@ -2,15 +2,14 @@
 
 use Design\CardPayments;
 use Design\Config;
-use Design\DesignerException;
 use Design\Notify;
-use Design\OfferStatus;
 use Design\OrderStatus;
-use Design\Products;
 use Design\Purchases;
 use Design\Sql;
 use Design\Wfp;
 use PHPUnit\Framework\TestCase;
+
+require_once __DIR__ . '/MoneyFixture.php';
 
 /**
  * Оплата карткою (етап 6, Task 2): платіж WayForPay, підтвердження serviceUrl, стан. Справжні гроші на dev — клієнт
@@ -22,7 +21,8 @@ use PHPUnit\Framework\TestCase;
  */
 final class CardPaymentsTest extends TestCase
 {
-    private const MONEY_COLS = ['inv_sum', 'credit', 'credit_ra', 'temp_credit_ra', 'parent_id', 'overdraft_start', 'overdraft_days'];
+    use MoneyFixture;
+
     private const MERCHANT = 'test_merch_n1';
     private const SECRET = 'phpunit-wfp-secret-not-real-0123456789';
     private const DOMAIN = 'dev.design.wolf.ua';
@@ -30,15 +30,6 @@ final class CardPaymentsTest extends TestCase
     private const DEBTOR = 'Спершу погасіть заборгованість на wolf.ua';
     private const PAID_NOT_BOUGHT = 'Гроші зараховано на баланс, але покупку не проведено: ';
 
-    private int $client;
-    private int $designer;
-    /** @var array<int, array> рядки customers до тесту */
-    private array $saved = [];
-    private int $maxTransaction = 0;
-    /** @var list<int> */
-    private array $orders = [];
-    /** @var resource|null паралельне підтвердження (test_callback_repeat_and_parallel_single_credit) */
-    private $child = null;
     private array $oldEnv = [];
     private string $log = '';
     private string|false $oldLog = false;
@@ -52,77 +43,12 @@ final class CardPaymentsTest extends TestCase
         putenv('DESIGN_WFP_MERCHANT=' . self::MERCHANT);
         putenv('DESIGN_WFP_SECRET=' . self::SECRET);
         putenv('DESIGN_WFP_DOMAIN=' . self::DOMAIN);
-
-        $this->client = (int)getenv('DESIGN_TEST_CUSTOMER_ID');
-        $this->designer = (int)getenv('DESIGN_TEST_DESIGNER_ID');
-        if ($this->client <= 0 || $this->designer <= 0) self::markTestSkipped('DESIGN_TEST_CUSTOMER_ID / DESIGN_TEST_DESIGNER_ID не задані');
-        Notify::$sent = [];
-        $this->maxTransaction = (int)Sql::value('SELECT COALESCE(MAX(id), 0) FROM transaction');
-        foreach ([$this->client, $this->designer] as $id) {
-            $row = Sql::one('SELECT ' . implode(', ', self::MONEY_COLS) . ' FROM customers WHERE id = ?', [$id]);
-            if ($row === null) self::markTestSkipped("Клієнта $id немає в customers");
-            $this->saved[$id] = $row;
-        }
-        // Фатальна помилка PHP не дійде до tearDown — гроші 29/25 повертає ще й завершення процесу (після tearDown — нічого не робить)
-        register_shutdown_function(function (): void {
-            if (!$this->saved) return;
-            foreach ($this->moneySteps() as $step) {
-                try {
-                    $step();
-                } catch (\Throwable) {
-                }
-            }
-            $this->saved = [];
-        });
-    }
-
-    /**
-     * Повернення грошей: зупинити паралельний процес, відкотити відкриту транзакцію, повернути колонки customers, видалити свої
-     * рядки transaction. Для tearDown і для завершення процесу
-     * @return list<\Closure(): void>
-     */
-    private function moneySteps(): array
-    {
-        return [
-            function (): void {
-                if (is_resource($this->child)) {
-                    proc_terminate($this->child);
-                    proc_close($this->child);
-                }
-                $this->child = null;
-            },
-            static function (): void {
-                if (Sql::pdo()->inTransaction()) Sql::pdo()->rollBack();
-            },
-            function (): void {
-                foreach ($this->saved as $id => $row) {
-                    Sql::exec('UPDATE customers SET ' . implode(', ', array_map(static fn($c) => "$c = ?", self::MONEY_COLS)) . ' WHERE id = ?',
-                        [...array_values($row), $id]);
-                }
-            },
-            function (): void {
-                if ($this->saved) {
-                    Sql::exec("DELETE FROM transaction WHERE id > ? AND paymethod LIKE '[design]%' AND customer_id IN (?, ?)",
-                        [$this->maxTransaction, $this->client, $this->designer]);
-                }
-            },
-        ];
+        $this->moneySetUp();
     }
 
     protected function tearDown(): void
     {
-        $steps = [
-            ...$this->moneySteps(),
-            function (): void {
-                if (!$this->orders) return;
-                $in = implode(',', array_map('intval', $this->orders));
-                Sql::exec("DELETE FROM design_wfp_payments WHERE order_id IN ($in)");
-                Sql::exec("DELETE FROM design_purchases WHERE order_id IN ($in)");
-                Sql::exec("DELETE FROM design_files WHERE order_id IN ($in)");
-                Sql::exec("DELETE m FROM design_messages m JOIN design_offers f ON f.id = m.offer_id WHERE f.order_id IN ($in)");
-                Sql::exec("DELETE FROM design_offers WHERE order_id IN ($in)");
-                Sql::exec("DELETE FROM design_orders WHERE id IN ($in)");
-            },
+        $this->moneyTearDown([
             static function (): void {
                 CardPayments::$afterLock = null;
                 Purchases::$afterLock = null;
@@ -135,78 +61,10 @@ final class CardPaymentsTest extends TestCase
                 ini_set('error_log', $this->oldLog === false ? '' : $this->oldLog);
                 if ($this->log !== '') @unlink($this->log);
             },
-        ];
-        $error = null;
-        foreach ($steps as $step) {
-            try {
-                $step();
-            } catch (\Throwable $e) {
-                $error ??= $e;
-            }
-        }
-        $this->orders = [];
-        $this->saved = [];
-        Notify::$sent = [];
-        if ($error !== null) throw $error;
-    }
-
-    // ---------- підготовка ----------
-
-    private function money(int $id, int|float $invSum, int $credit = 0, array $extra = []): void
-    {
-        $set = ['inv_sum' => $invSum, 'credit' => $credit, 'credit_ra' => 0, 'temp_credit_ra' => 0, 'parent_id' => 0,
-                'overdraft_start' => null, 'overdraft_days' => null];
-        $set = array_merge($set, $extra);
-        Sql::exec('UPDATE customers SET ' . implode(', ', array_map(static fn($c) => "$c = ?", array_keys($set))) . ' WHERE id = ?',
-            [...array_values($set), $id]);
-    }
-
-    /** @return array{0:int, 1:int} [orderId, offerId] */
-    private function order(int $p = 1200, int $d = 960, int $layouts = 1, int $status = OrderStatus::IN_WORK, array $orderExtra = []): array
-    {
-        $orderId = Sql::insert('design_orders', [
-            'customer_id' => $this->client,
-            'product_id' => Products::visible()[0]['id'],
-            'status' => $status,
-            'title' => 'Тест оплати карткою',
-            'answers' => '[]',
-        ] + $orderExtra);
-        $this->orders[] = $orderId;
-        $offerId = Sql::insert('design_offers', [
-            'order_id' => $orderId, 'designer_id' => $this->designer, 'status' => OfferStatus::CHOSEN,
-            'text' => 'Зроблю', 'price_designer' => $d, 'markup_percent' => 25, 'price_client' => $p, 'deadline' => date('Y-m-d'),
-        ]);
-        Sql::exec('UPDATE design_orders SET chosen_offer_id = ?, chosen_at = NOW() WHERE id = ?', [$offerId, $orderId]);
-        for ($i = 1; $i <= $layouts; $i++) $this->layout($orderId, "Макет $i");
-        return [$orderId, $offerId];
-    }
-
-    private function layout(int $orderId, string $label, int $status = 1, ?int $purchaseId = null): int
-    {
-        return Sql::insert('design_files', [
-            'order_id' => $orderId, 'label' => $label, 'original_name' => "$label.pdf", 'file' => bin2hex(random_bytes(4)) . '.pdf',
-            'size' => 1000, 'md5' => md5($label), 'status' => $status, 'purchase_id' => $purchaseId,
         ]);
     }
 
-    private function balance(int $id): array
-    {
-        $r = Sql::one('SELECT inv_sum, credit, overdraft_start, overdraft_days FROM customers WHERE id = ?', [$id]);
-        return ['inv_sum' => (int)round((float)$r['inv_sum']), 'credit' => (int)$r['credit'],
-                'overdraft_start' => $r['overdraft_start'], 'overdraft_days' => $r['overdraft_days'] === null ? null : (int)$r['overdraft_days']];
-    }
-
-    /** @return list<array> рядки transaction цього тесту */
-    private function transactions(): array
-    {
-        return Sql::all("SELECT * FROM transaction WHERE id > ? AND paymethod LIKE '[design]%' AND customer_id IN (?, ?) ORDER BY id",
-            [$this->maxTransaction, $this->client, $this->designer]);
-    }
-
-    private function purchases(int $orderId): array
-    {
-        return Sql::all('SELECT * FROM design_purchases WHERE order_id = ? ORDER BY id', [$orderId]);
-    }
+    // ---------- підготовка: MoneyFixture (гроші 29/25, замовлення, макети, баланси, transaction) + платежі ----------
 
     private function payment(string $ref): ?array
     {
@@ -216,16 +74,6 @@ final class CardPaymentsTest extends TestCase
     private function payments(int $orderId): array
     {
         return Sql::all('SELECT * FROM design_wfp_payments WHERE order_id = ? ORDER BY id', [$orderId]);
-    }
-
-    private function assertRefused(callable $fn, string $msg): void
-    {
-        try {
-            $fn();
-            $this->fail('очікувалась відмова: ' . $msg);
-        } catch (DesignerException $e) {
-            $this->assertSame($msg, $e->getMessage());
-        }
     }
 
     /** Платіж для замовлення з поточною недостачею (як вкладка картки): ref і сума Y */
@@ -454,6 +302,16 @@ final class CardPaymentsTest extends TestCase
         putenv('DESIGN_WFP_SECRET=' . self::SECRET);
         Wfp::$fallback = null;
 
+        // Секрет є, а merchant у конфігурації немає — теж 503 (не «чужий магазин»), нічого не змінено
+        putenv('DESIGN_WFP_MERCHANT');
+        Wfp::$fallback = static fn(string $key) => null;
+        $r = CardPayments::callback($good);
+        $this->assertSame(503, $r['code']);
+        $this->assertNull($r['after']);
+        $this->assertUntouched($ref, $before, $c, $d);
+        putenv('DESIGN_WFP_MERCHANT=' . self::MERCHANT);
+        Wfp::$fallback = null;
+
         // Справжнє — проходить
         $this->assertAccepted(CardPayments::callback($good), $ref);
         $this->assertSame(1, (int)$this->payment($ref)['result']);
@@ -543,6 +401,147 @@ final class CardPaymentsTest extends TestCase
         $this->assertSame(['status' => 'Approved', 'result' => 1, 'text' => 'Оплачено карткою'], CardPayments::state($orderId, $this->client, $ref));
         $msgs = \Design\Messages::list($offerId);
         $this->assertSame('Клієнт купив макети за 1' . "\u{00A0}" . '200 грн', end($msgs)['text']);
+
+        // Пізніше (не за порядком) — Declined на той самий orderReference: accept, raw — нове, але статус лишається Approved
+        $late = $this->cb($ref, 700, 'Declined');
+        $r = CardPayments::callback($late);
+        $this->assertAccepted($r, $ref);
+        $this->assertNull($r['after']);
+        $row = $this->payment($ref);
+        $this->assertSame(['Approved', 1, 1], [$row['status'], (int)$row['credited'], (int)$row['result']]);
+        $this->assertEquals($late, json_decode($row['raw'], true));
+        $this->assertSame(0, $this->balance($this->client)['inv_sum']);
+        $this->assertCount(3, $this->transactions());
+    }
+
+    /**
+     * Збій після коммиту зарахування (процес упав / тайм-аут до купівлі): credited = 1, result = 0. Повтор Approved від WayForPay
+     * доводить купівлю: поки іменований замок платежу тримає інший (перший ще працює) — лише accept; потім — купівля,
+     * result 1, сповіщення дизайнеру; ще повтор — нічого
+     */
+    public function test_credited_not_bought_recovers_on_repeat(): void
+    {
+        [$orderId] = $this->order(1200, 960);
+        $this->money($this->client, 500);
+        $this->money($this->designer, 0);
+        [$ref] = $this->pay($orderId);
+        $this->creditedOnly($ref, 700);
+        $id = (int)$this->payment($ref)['id'];
+
+        // Перший виклик «ще працює» — тримає іменований замок у своєму зʼєднанні
+        $other = $this->connection();
+        $this->assertSame(1, (int)$other->query("SELECT GET_LOCK('design_wfp_$id', 0)")->fetchColumn());
+        $r = CardPayments::callback($this->cb($ref, 700));
+        $this->assertAccepted($r, $ref);
+        $this->assertNull($r['after']);
+        $this->assertSame([1, 0, null], [(int)$this->payment($ref)['credited'], (int)$this->payment($ref)['result'], $this->payment($ref)['purchase_id']]);
+        $this->assertSame([], $this->purchases($orderId));
+        $other->query("SELECT RELEASE_LOCK('design_wfp_$id')");
+
+        $r = CardPayments::callback($this->cb($ref, 700));
+        $this->assertAccepted($r, $ref);
+        $p = $this->purchases($orderId);
+        $this->assertCount(1, $p);
+        $row = $this->payment($ref);
+        $this->assertSame([1, 1, (int)$p[0]['id']], [(int)$row['credited'], (int)$row['result'], (int)$row['purchase_id']]);
+        $this->assertSame(0, $this->balance($this->client)['inv_sum']);
+        $this->assertSame(960, $this->balance($this->designer)['inv_sum']);
+        $this->assertSame([700, -1200, 960], array_map(static fn($t) => (int)$t['payment_done'], $this->transactions()), 'поповнення не повторилось');
+        $this->assertInstanceOf(\Closure::class, $r['after']);
+        ($r['after'])();
+        $this->assertSame([$this->designer], array_column(Notify::$sent, 'customer_id'));
+        // Замок звільнено — інше зʼєднання бере його одразу
+        $this->assertSame(1, (int)$other->query("SELECT GET_LOCK('design_wfp_$id', 0)")->fetchColumn());
+        $other->query("SELECT RELEASE_LOCK('design_wfp_$id')");
+
+        $again = CardPayments::callback($this->cb($ref, 700));
+        $this->assertAccepted($again, $ref);
+        $this->assertNull($again['after']);
+        $this->assertCount(1, $this->purchases($orderId));
+
+        // Не-Approved повтор купівлю не доводить
+        [$second] = $this->order(1200, 960);
+        $this->money($this->client, 0);
+        [$ref2] = $this->pay($second);
+        $this->creditedOnly($ref2, 1200);
+        $this->assertNull(CardPayments::callback($this->cb($ref2, 1200, 'Declined'))['after']);
+        $this->assertSame(0, (int)$this->payment($ref2)['result']);
+        $this->assertSame([], $this->purchases($second));
+    }
+
+    /**
+     * Купівля пройшла, а результат не записано (збій після коммиту buy()): повтор знаходить купівлю цього замовлення, проведену
+     * після поповнення, і бере її (result 1) — не купує вдруге і не пише «Макети вже куплено»
+     */
+    public function test_recovery_adopts_purchase_made_after_credit(): void
+    {
+        [$orderId] = $this->order(1200, 960);
+        $this->money($this->client, 500);
+        $this->money($this->designer, 0);
+        [$ref] = $this->pay($orderId);
+        $this->creditedOnly($ref, 700);
+        $bought = Purchases::buy($orderId, $this->client, 1200, cardFunded: true);
+
+        $r = CardPayments::callback($this->cb($ref, 700));
+
+        $this->assertAccepted($r, $ref);
+        $row = $this->payment($ref);
+        $this->assertSame([1, $bought['purchase_id'], null], [(int)$row['result'], (int)$row['purchase_id'], $row['result_text']]);
+        $this->assertCount(1, $this->purchases($orderId));
+        $this->assertSame(0, $this->balance($this->client)['inv_sum']);
+    }
+
+    /**
+     * Технічний збій купівлі (не відмова): result лишається 0, відповідь 500 — WayForPay повторить; повтор доводить купівлю
+     */
+    public function test_technical_failure_retried(): void
+    {
+        [$orderId] = $this->order(1200, 960);
+        $this->money($this->client, 500);
+        $this->money($this->designer, 0);
+        [$ref] = $this->pay($orderId);
+        Purchases::$afterLock = static function (): void {
+            throw new \RuntimeException('тестовий збій купівлі');
+        };
+
+        $r = CardPayments::callback($this->cb($ref, 700));
+
+        $this->assertSame(500, $r['code']);
+        $this->assertNull($r['after']);
+        $row = $this->payment($ref);
+        $this->assertSame(['Approved', 1, 0], [$row['status'], (int)$row['credited'], (int)$row['result']]);
+        $this->assertSame(1200, $this->balance($this->client)['inv_sum'], 'гроші зараховано');
+        $this->assertSame([], $this->purchases($orderId));
+        $this->assertStringContainsString('тестовий збій купівлі', (string)file_get_contents($this->log));
+
+        Purchases::$afterLock = null;
+        $r = CardPayments::callback($this->cb($ref, 700));
+        $this->assertAccepted($r, $ref);
+        $this->assertSame(1, (int)$this->payment($ref)['result']);
+        $this->assertSame([700, -1200, 960], array_map(static fn($t) => (int)$t['payment_done'], $this->transactions()));
+    }
+
+    /**
+     * Стан «зараховано, але ще не куплено», як після падіння процесу одразу після коммиту зарахування: баланс + Y, рядок
+     * поповнення, платіж Approved / credited = 1 / result = 0
+     */
+    private function creditedOnly(string $ref, int $y): void
+    {
+        $p = $this->payment($ref);
+        Sql::exec('UPDATE customers SET inv_sum = inv_sum + ? WHERE id = ?', [$y, $this->client]);
+        $tr = Sql::insert('transaction', [
+            'customer_id' => $this->client, 'orderstatus' => 'COMPLETE', 'paymethod' => '[design] Поповнення карткою, замовлення №' . $p['order_id'],
+            'payment_done' => $y, 'payu_id' => $ref, 'order_id' => null, 'type_id' => 0, 'user_id' => 0, 'created_ts' => time(),
+        ]);
+        Sql::exec("UPDATE design_wfp_payments SET status = 'Approved', credited = 1, transaction_id = ? WHERE id = ?", [$tr, $p['id']]);
+    }
+
+    /** Окреме зʼєднання з тією ж базою (інший «процес») */
+    private function connection(): \PDO
+    {
+        return new \PDO(
+            'mysql:host=' . \CdnConfig::get('db_host') . ';port=' . \CdnConfig::get('db_port') . ';dbname=' . Sql::value('SELECT DATABASE()') . ';charset=utf8mb4',
+            \CdnConfig::get('db_username'), \CdnConfig::get('db_password'), [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
     }
 
     /**
@@ -696,6 +695,10 @@ final class CardPaymentsTest extends TestCase
                 function (int $orderId): void {
                     // Кредиту вистачило б на купівлю — відмовляє саме перевірка боржника
                     $this->money($this->client, -100, 100000, ['overdraft_start' => date('Y-m-d', strtotime('-40 days')), 'overdraft_days' => 30]);
+                    // Вердикт «боржник» пишеться в транзакції зарахування — до купівлі справа не доходить
+                    Purchases::$afterLock = function (): void {
+                        $this->fail('боржнику купівля не запускається');
+                    };
                 },
                 self::DEBTOR,
             ],
@@ -766,6 +769,27 @@ final class CardPaymentsTest extends TestCase
         $this->assertSame(1, (int)$this->payment($ref)['result']);
         $this->assertSame(['inv_sum' => -300, 'credit' => 1000, 'overdraft_start' => $start, 'overdraft_days' => 30], $this->balance($this->client));
         $this->assertSame([500, -500, 400], array_map(static fn($t) => (int)$t['payment_done'], $this->transactions()));
+    }
+
+    /**
+     * Був ≥ 0 зі старою датою овердрафту (−100 днів) і, поки платив карткою, витратив частину грошей на wolf.ua (лишився ≥ 0):
+     * поповнення + купівля в кредит → мінус; до картки в мінусі не був — це новий овердрафт, дата сьогоднішня (правило етапу 5)
+     */
+    public function test_was_not_negative_stale_overdraft_starts_today(): void
+    {
+        [$orderId] = $this->order(1200, 960);
+        $stale = date('Y-m-d', strtotime('-100 days'));
+        $this->money($this->client, 100, 1000, ['overdraft_start' => $stale, 'overdraft_days' => 30]);
+        $this->money($this->designer, 0);
+        [$ref, $card] = $this->pay($orderId);
+        $this->assertSame(1100, $card);
+        $this->money($this->client, 50, 1000, ['overdraft_start' => $stale, 'overdraft_days' => 30]);
+
+        $r = CardPayments::callback($this->cb($ref, 1100));
+
+        $this->assertAccepted($r, $ref);
+        $this->assertSame(1, (int)$this->payment($ref)['result']);
+        $this->assertSame(['inv_sum' => -50, 'credit' => 1000, 'overdraft_start' => date('Y-m-d'), 'overdraft_days' => 30], $this->balance($this->client));
     }
 
     public function test_state_only_own(): void

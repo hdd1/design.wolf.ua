@@ -52,18 +52,32 @@ final class Wfp
         return self::sign($parts);
     }
 
-    /** Підпис запиту serviceUrl: merchantAccount;orderReference;amount;currency;authCode;cardPan;transactionStatus;reasonCode */
+    /**
+     * Підпис запиту serviceUrl: merchantAccount;orderReference;amount;currency;authCode;cardPan;transactionStatus;reasonCode.
+     * amount у JSON — число (500 або 1547.36), а в рядок підпису WayForPay може записати його і як «500», і як «500.00» —
+     * приймаються обидва вигляди (як прийшло, number_format(…, 2, '.', '') і число без нулів у дробі)
+     */
     public static function callbackValid(array $d): bool
     {
         $given = $d['merchantSignature'] ?? null;
         if (!is_string($given) || $given === '') return false;
+        $given = strtolower($given);
         $parts = [];
         foreach (['merchantAccount', 'orderReference', 'amount', 'currency', 'authCode', 'cardPan', 'transactionStatus', 'reasonCode'] as $k) {
             $v = $d[$k] ?? '';
             if (!is_scalar($v)) return false;
-            $parts[] = $v;
+            $parts[$k] = $v;
         }
-        return hash_equals(self::sign($parts), strtolower($given));
+        if (hash_equals(self::sign($parts), $given)) return true;
+        $amount = $parts['amount'];
+        if (!is_bool($amount) && is_numeric($amount)) {
+            foreach (array_unique([number_format((float)$amount, 2, '.', ''), (string)(float)$amount]) as $form) {
+                if ($form === (string)$amount) continue;
+                $parts['amount'] = $form;
+                if (hash_equals(self::sign($parts), $given)) return true;
+            }
+        }
+        return false;
     }
 
     /** Відповідь на serviceUrl: {orderReference, status: accept, time, signature(orderReference;status;time)} */
@@ -85,7 +99,7 @@ final class Wfp
     private static function conf(string $env, string $key): string
     {
         $v = getenv($env);
-        if ($v !== false && $v !== '') return $v;
+        if ($v !== false && trim($v) !== '') return trim($v);
         $v = self::$fallback !== null ? (self::$fallback)($key) : \CdnConfig::get($key);
         return is_scalar($v) ? trim((string)$v) : '';
     }

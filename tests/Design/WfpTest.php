@@ -125,6 +125,33 @@ final class WfpTest extends TestCase
         $this->assertFalse(Wfp::callbackValid($d));
     }
 
+    /**
+     * Цілі суми: у JSON WayForPay шле число (500 або 500.0 → після json_decode int/float), а підписати могла як «500» чи «500.00».
+     * Обидва варіанти підпису приймаються; інша сума — ні
+     */
+    public function test_callback_whole_amount_both_formats(): void
+    {
+        $fields = static fn(string $amount): array => [self::TEST_MERCHANT, 'design-7-3', $amount, 'UAH', '541963', '41****8217', 'Approved', '1100'];
+        $d = [
+            'merchantAccount' => self::TEST_MERCHANT, 'orderReference' => 'design-7-3', 'currency' => 'UAH', 'authCode' => '541963',
+            'cardPan' => '41****8217', 'transactionStatus' => 'Approved', 'reasonCode' => 1100,
+        ];
+        $sig500 = hash_hmac('md5', implode(';', $fields('500')), self::TEST_SECRET);
+        $sig500_00 = hash_hmac('md5', implode(';', $fields('500.00')), self::TEST_SECRET);
+
+        foreach ([500, 500.0, '500', '500.00'] as $amount) {
+            $this->assertTrue(Wfp::callbackValid(['amount' => $amount, 'merchantSignature' => $sig500] + $d), 'підпис «500», amount ' . var_export($amount, true));
+            $this->assertTrue(Wfp::callbackValid(['amount' => $amount, 'merchantSignature' => $sig500_00] + $d), 'підпис «500.00», amount ' . var_export($amount, true));
+        }
+        $this->assertTrue(Wfp::callbackValid(['amount' => 500, 'merchantSignature' => strtoupper($sig500_00)] + $d), 'регістр підпису');
+        foreach ([501, 500.01, 'abc', '', null] as $amount) {
+            $this->assertFalse(Wfp::callbackValid(['amount' => $amount, 'merchantSignature' => $sig500_00] + $d), 'amount ' . var_export($amount, true));
+        }
+        // Дробова сума: «1547.36» і number_format дають те саме
+        $sig = hash_hmac('md5', implode(';', [self::TEST_MERCHANT, 'design-7-3', '1547.36', 'UAH', '541963', '41****8217', 'Approved', '1100']), self::TEST_SECRET);
+        $this->assertTrue(Wfp::callbackValid(['amount' => 1547.36, 'merchantSignature' => $sig] + $d));
+    }
+
     public function test_answer_signature(): void
     {
         $this->assertSame([
@@ -151,6 +178,18 @@ final class WfpTest extends TestCase
         $this->assertSame('cfg_merchant', Wfp::merchant());
         $this->assertSame('cfg-secret', Wfp::secret());
         $this->assertSame('cfg.example', Wfp::domain());
+
+        // Пробіли й перевід рядка в env і в конфігурації обрізаються; env з самих пробілів — як порожній
+        putenv('DESIGN_WFP_MERCHANT= ' . self::TEST_MERCHANT . " \n");
+        putenv('DESIGN_WFP_SECRET=' . self::TEST_SECRET . "\n");
+        putenv('DESIGN_WFP_DOMAIN=   ');
+        $this->assertSame(self::TEST_MERCHANT, Wfp::merchant());
+        $this->assertSame(self::TEST_SECRET, Wfp::secret());
+        $this->assertSame('cfg.example', Wfp::domain());
+        putenv('DESIGN_WFP_SECRET= ');
+        Wfp::$fallback = fn(string $key) => $key === 'design_wfp_secret' ? "  cfg-secret\n" : null;
+        $this->assertSame('cfg-secret', Wfp::secret());
+        putenv('DESIGN_WFP_MERCHANT');
 
         // немає секрету ніде — виняток, а не підпис порожнім ключем; секрет у повідомленні не з'являється
         Wfp::$fallback = fn(string $key) => null;

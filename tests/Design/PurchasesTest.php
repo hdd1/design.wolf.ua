@@ -218,6 +218,7 @@ final class PurchasesTest extends TestCase
         $this->assertSame([
             'amount_client' => 800, 'amount_designer' => 640, 'price_client' => 800, 'price_designer' => 640,
             'balance' => 1000, 'credit' => 0, 'after' => 200, 'can' => true, 'reason' => '', 'new_layouts' => 2,
+            'card' => 0, 'debtor' => false, 'debtor_text' => '',
         ], $q);
 
         $this->money($this->client, 100, 200);
@@ -229,6 +230,88 @@ final class PurchasesTest extends TestCase
 
         $this->money($this->client, -2000, 1000);
         $this->assertSame('Не вистачає 1' . self::NB . '800 грн', Purchases::quote($orderId, $this->client)['reason']);
+    }
+
+    /**
+     * Етап 6: card — недостача реальних грошей Y = P − max(inv_sum, 0) (кредит не враховується; копійки — вгору до гривні),
+     * debtor — inv_sum < −credit або прострочений овердрафт (як блокування wolf.ua)
+     */
+    public function test_quote_card_and_debtor(): void
+    {
+        [$orderId] = $this->order(1200, 960);
+        $debtor = 'Спершу погасіть заборгованість на wolf.ua';
+        $pick = static fn(array $q): array => [$q['card'], $q['debtor'], $q['debtor_text']];
+
+        $this->money($this->client, 500);
+        $this->assertSame([700, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // Кредит на картку не впливає: карткою — та сама недостача реальних грошей
+        $this->money($this->client, 500, 100000);
+        $this->assertSame([700, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        $this->money($this->client, 1200);
+        $this->assertSame([0, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        $this->money($this->client, 5000);
+        $this->assertSame([0, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // Копійки: 1199,50 — бракує 0,50 → карткою 1 грн
+        $this->money($this->client, 1199.5);
+        $this->assertSame([1, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // У мінусі в межах кредиту — карткою вся ціна, не боржник (рівно −credit — ще не боржник)
+        $this->money($this->client, -300, 1000);
+        $this->assertSame([1200, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        $this->money($this->client, -1000, 1000);
+        $this->assertSame([1200, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        $this->money($this->client, 0);
+        $this->assertSame([1200, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // За межею кредиту — боржник
+        $this->money($this->client, -1000.5, 1000);
+        $this->assertSame([1200, true, $debtor], $pick(Purchases::quote($orderId, $this->client)));
+        // Прострочений овердрафт — боржник і в межах кредиту; останній день терміну — ще ні
+        $this->money($this->client, -100, 100000, ['overdraft_start' => date('Y-m-d', strtotime('-40 days')), 'overdraft_days' => 30]);
+        $this->assertSame([1200, true, $debtor], $pick(Purchases::quote($orderId, $this->client)));
+        $this->money($this->client, -100, 100000, ['overdraft_start' => date('Y-m-d', strtotime('-30 days')), 'overdraft_days' => 30]);
+        $this->assertSame([1200, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // Стара дата овердрафту при плюсі — не боржник
+        $this->money($this->client, 100, 0, ['overdraft_start' => date('Y-m-d', strtotime('-100 days')), 'overdraft_days' => 30]);
+        $this->assertSame([1100, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // Доопрацювання без доплати (P = 0) — картка не потрібна
+        [$zero] = $this->order(800, 640, 1, OrderStatus::REWORK, ['paid_client' => 800, 'paid_designer' => 640]);
+        $this->money($this->client, 0);
+        $this->assertSame([0, false, ''], $pick(Purchases::quote($zero, $this->client)));
+    }
+
+    /**
+     * Купівля після зарахування картки (cardFunded): клієнт був у мінусі −300 з початим овердрафтом, +500 карткою → 200,
+     * купівля 500 → знов −300, і дата початку овердрафту лишається тією ж (без cardFunded — етап 5 — стала б сьогоднішньою).
+     * Дати немає — як на етапі 5: від сьогодні
+     */
+    public function test_card_funded_keeps_overdraft_start(): void
+    {
+        $start = date('Y-m-d', strtotime('-5 days'));
+
+        [$orderId] = $this->order(500, 400);
+        $this->money($this->client, 200, 1000, ['overdraft_start' => $start, 'overdraft_days' => 30]);
+        Purchases::buy($orderId, $this->client, 500, cardFunded: true);
+        $this->assertSame(['inv_sum' => -300, 'credit' => 1000, 'overdraft_start' => $start, 'overdraft_days' => 30],
+            $this->balance($this->client));
+
+        // Те саме без cardFunded — правило етапу 5 (був ≥ 0 → овердрафт від сьогодні)
+        [$second] = $this->order(500, 400);
+        $this->money($this->client, 200, 1000, ['overdraft_start' => $start, 'overdraft_days' => 30]);
+        Purchases::buy($second, $this->client, 500);
+        $this->assertSame(date('Y-m-d'), $this->balance($this->client)['overdraft_start']);
+
+        // cardFunded, дати немає — від сьогодні, термін 30
+        [$third] = $this->order(500, 400);
+        $this->money($this->client, 200, 1000);
+        Purchases::buy($third, $this->client, 500, cardFunded: true);
+        $this->assertSame(['inv_sum' => -300, 'credit' => 1000, 'overdraft_start' => date('Y-m-d'), 'overdraft_days' => 30],
+            $this->balance($this->client));
+
+        // cardFunded, у мінус не пішов — дата не чіпається (і стара лишається як є)
+        [$fourth] = $this->order(500, 400);
+        $this->money($this->client, 500, 0, ['overdraft_start' => $start, 'overdraft_days' => 30]);
+        Purchases::buy($fourth, $this->client, 500, cardFunded: true);
+        $this->assertSame(['inv_sum' => 0, 'credit' => 0, 'overdraft_start' => $start, 'overdraft_days' => 30],
+            $this->balance($this->client));
     }
 
     public function test_buy_moves_money_and_writes_rows(): void

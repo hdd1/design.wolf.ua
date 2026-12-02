@@ -11,7 +11,12 @@ page.route (адреса https://ws.test/ вигадана — у мережу �
 (5) «Скопіювати в хмару» купленого макета: подвійний натиск — один запит, «Копіюємо…» з опитуванням панелі, поки макет у
 черзі, → «У хмарі ✓» (опитування зупинилось); помилка — «Не вдалося, спробуйте ще», натиск — повторний запит;
 (6) доопрацювання: жива підказка доплати у формі «Ще не закінчили»; «Відмовитися» з підтвердженням (скасоване — нічого не
-шле і форму не блокує); stage з опитування змінився — сторінка перечитується, але не поки в полі чату є текст.
+шле і форму не блокує); stage з опитування змінився — сторінка перечитується, але не поки в полі чату є текст;
+(7) етап 6, оплата карткою: вкладки вікна перемикаються, вкладка «Visa/Mastercard» перечитується разом із «З балансу»,
+«Оплатити з балансу» відкриває першу вкладку, «Сплатити … карткою» — один перехід (подвійний натиск нічого не шле);
+плашка «Платіж обробляється…» (?pay=) опитує стан: поки чекаємо — «Купую» вимкнена («Чекаємо підтвердження оплати карткою»,
+'ws:layouts' її не вмикає), «чий хід» схований; куплено — перехід на сторінку з «Оплачено карткою», гроші на балансі —
+причина й кінець опитування, 2 хв минули — «Якщо гроші списано…»; в обох останніх «Купую» і «чий хід» повертаються.
 Запуск: python3 -m pytest tests/e2e/test_workspace_js.py -q
 """
 import json, os, re, subprocess
@@ -48,7 +53,8 @@ echo View::fetch("partials/workspace", ["role" => "client", "order" => ["id" => 
     "turn" => ["mine" => true, "text" => "Ваш хід: перевірте макети і натисніть «Купую»", "sub" => "", "icon" => "fa-file-check"],
     "chat" => $chat, "panel" => $panel, "edit" => false, "csrf" => "x", "chunk" => 1048576,
     "quote" => ["amount_client" => 1200, "amount_designer" => 1000, "price_client" => 1200, "price_designer" => 1000, "balance" => 5000,
-        "credit" => 0, "after" => 3800, "can" => true, "reason" => "", "new_layouts" => 1]]);
+        "credit" => 0, "after" => 3800, "can" => true, "reason" => "", "new_layouts" => 1, "card" => 0, "debtor" => false,
+        "debtor_text" => ""]]);
 '''
 
 
@@ -68,6 +74,10 @@ class Site:
         self.cloud = None
         self.layout_gets = 0
         self.quotes = 0
+        self.cards = []
+        self.card = None
+        self.states = []
+        self.state = None
         self.uploads = []
         self.layouts = [{'id': 7, 'label': 'Візитка', 'original_name': 'Візитка.pdf', 'size': 1000, 'size_text': '1000 Б', 'ext': 'pdf'}]
         self.messages = []
@@ -90,9 +100,22 @@ class Site:
         elif path == '/orders/1/buy' and request.method == 'GET':
             self.quotes += 1
             self.json(route, {'quote': {}, 'html': '<p data-fresh>Свіжа сума</p>'
-                              '<button type="button" class="btn" data-pay-submit data-amount="1200">Оплатити</button>'})
+                              '<button type="button" class="btn" data-pay-submit data-amount="1200">Оплатити</button>',
+                              'card_html': '<p data-card-fresh>Сплатити карткою 700 грн</p>'
+                              '<button type="button" class="btn" data-pay-goto="balance">Оплатити з балансу</button>'
+                              '<form method="post" action="/orders/1/card" data-pay-card-form><input type="hidden" name="csrf" value="x">'
+                              '<input type="hidden" name="card" value="700">'
+                              '<button type="submit" class="btn" data-pay-card-submit>Сплатити 700 грн карткою</button></form>'})
         elif path == '/orders/1/buy':
             self.buy(route, request)
+        elif path == '/orders/1/card' and request.method == 'POST':
+            self.cards.append(request.post_data or '')
+            self.card(route, request)
+        elif path.startswith('/orders/1/card/'):
+            self.states.append(path)
+            self.json(route, self.state(len(self.states)))
+        elif path == '/orders/1/':
+            route.fulfill(content_type='text/html; charset=utf-8', body='<p data-order-page>Замовлення</p>')
         elif path == '/orders/1/rework' and request.method == 'POST':
             self.reworks.append(request.post_data or '')
             route.fulfill(content_type='text/html; charset=utf-8', body=self.html)
@@ -431,3 +454,116 @@ def test_rework_decline_confirm_and_stage_reload():
             pg.evaluate(poll)
         assert pg.evaluate('() => window.__stay') is None, 'сторінку перезавантажено'
     run(test, rework_html('client'))
+
+
+# ---------- Етап 6: оплата карткою ----------
+
+def test_card_tab_switch_goto_and_single_submit():
+    def test(pg, site):
+        balance, card = '[data-pay-panel="balance"]', '[data-pay-panel="card"]'
+        pg.click('[data-ws-buy]')
+        pg.wait_for_selector('[data-pay].show')
+        pg.wait_for_selector('[data-pay-card] [data-card-fresh]', state='attached')    # перечитано й вкладку картки
+        assert pg.is_visible(balance) and pg.is_hidden(card)
+        assert pg.is_disabled('[data-pay] .pay-tab:has-text("Виставити рахунок")'), 'рахунок — «Незабаром»'
+        pg.click('[data-pay-tab="card"]')
+        assert pg.is_hidden(balance) and pg.is_visible(card)
+        assert pg.get_attribute('[data-pay-tab="card"]', 'aria-selected') == 'true'
+        assert pg.get_attribute('[data-pay-tab="balance"]', 'aria-selected') == 'false'
+        assert pg.inner_text('[data-pay-card] [data-card-fresh]') == 'Сплатити карткою 700 грн'
+        pg.click('[data-pay-card] [data-pay-goto]')                                       # «Оплатити з балансу»
+        assert pg.is_visible(balance) and pg.is_hidden(card)
+        pg.focus('[data-pay-tab="balance"]')
+        pg.keyboard.press('ArrowRight')
+        assert pg.is_visible(card), 'стрілка → наступна вкладка'
+
+        # Подвійний натиск і ще одна відправка: перехід — один (відправки, яких сторінка не скасувала, рахує тест і сам
+        # їх зупиняє — інакше Chromium уже пішов би зі сторінки)
+        pg.evaluate("""() => { window.__sent = 0; window.__block = true;
+            document.addEventListener('submit', e => { if (!window.__block) return; if (!e.defaultPrevented) window.__sent++; e.preventDefault(); }); }""")
+        pg.dblclick('[data-pay-card] [data-pay-card-submit]')
+        pg.evaluate('() => document.querySelector("[data-pay-card-form]").requestSubmit()')
+        assert pg.evaluate('() => window.__sent') == 1, 'подвійний натиск — один перехід'
+        assert pg.inner_text('[data-pay-card] [data-pay-card-submit]') == 'Переходимо до оплати…'
+        # Справжній перехід: POST /orders/1/card з сумою і csrf
+        site.card = lambda route, request: route.fulfill(content_type='text/html; charset=utf-8', body='<p data-wfp>WayForPay</p>')
+        pg.evaluate('() => { window.__block = false; }')
+        with pg.expect_navigation():
+            pg.evaluate("""() => { const f = document.querySelector('[data-pay-card-form]'); delete f.dataset.sending; f.requestSubmit(); }""")
+        assert len(site.cards) == 1
+        assert 'card=700' in site.cards[0] and 'csrf=x' in site.cards[0]
+        assert pg.inner_text('[data-wfp]') == 'WayForPay'
+    run(test, buy_html())
+
+
+def pay_html(every=150, until=120000) -> str:
+    render = RENDER_BUY.replace('"debtor_text" => ""]]);', '"debtor_text" => ""], "pay" => ["ref" => "design-1-5", "status" => "New", '
+                                '"result" => 0, "text" => "Платіж обробляється…", "wait" => true]]);')
+    assert render != RENDER_BUY
+    html = page_html(render, ('vendor/bootstrap-5.3.3/js/bootstrap.bundle.min.js', 'chat.js', 'workspace-layouts.js', 'workspace.js',
+                              'workspace-buy.js', 'pay-state.js'))
+    return html.replace('data-pay-every="3000"', 'data-pay-every="%d"' % every).replace('data-pay-max="120000"', 'data-pay-max="%d"' % until)
+
+
+WAIT = {'status': 'New', 'result': 0, 'text': 'Платіж обробляється…', 'wait': True}
+
+
+def assert_waiting(pg):
+    assert pg.is_disabled('[data-ws-buy]'), '«Купую» вимкнена, поки оплата карткою обробляється'
+    assert pg.inner_text('[data-ws-buy-wait]') == 'Чекаємо підтвердження оплати карткою'
+    assert pg.is_hidden('[data-ws-buy-hint]')
+    assert pg.is_hidden('[data-ws-turn]'), '«натисніть «Купую»» не показуємо'
+    # Опитування панелі (є некуплений макет) «Купую» не вмикає
+    pg.evaluate('''() => document.dispatchEvent(new CustomEvent('ws:layouts', {detail: {order: 1, layouts: [{id: 7, purchased: false}]}}))''')
+    assert pg.is_disabled('[data-ws-buy]')
+    pg.click('[data-ws-buy]', force=True)
+    pg.wait_for_timeout(300)
+    assert pg.query_selector('[data-pay].show') is None, 'вікно оплати не відкривається'
+
+
+def assert_settled(pg):
+    pg.wait_for_function('() => !document.querySelector("[data-ws-buy]").disabled', timeout=5000)
+    assert pg.is_hidden('[data-ws-buy-wait]')
+    assert pg.is_visible('[data-ws-turn]')
+    assert pg.inner_text('[data-ws-turn-text]') == 'Ваш хід: перевірте макети і натисніть «Купую»'
+
+
+def test_pay_state_polls_then_bought_reloads():
+    def test(pg, site):
+        site.state = lambda n: WAIT if n < 3 else {'status': 'Approved', 'result': 1, 'text': 'Оплачено карткою', 'wait': False}
+        assert pg.inner_text('[data-pay-state-text]') == 'Платіж обробляється…'
+        assert_waiting(pg)
+        pg.wait_for_url(BASE + '/orders/1/?done=card', timeout=5000)
+        assert pg.inner_text('[data-order-page]') == 'Замовлення'
+        assert site.states == ['/orders/1/card/design-1-5'] * 3, 'опитування до підтвердження'
+    run(test, pay_html())
+
+
+def test_pay_state_on_balance_stops_polling():
+    def test(pg, site):
+        reason = 'Гроші зараховано на баланс, але покупку не проведено: Ціна змінилася — перевірте суму'
+        site.state = lambda n: WAIT if n < 2 else {'status': 'Approved', 'result': 2, 'text': reason, 'wait': False}
+        assert_waiting(pg)
+        pg.wait_for_function('() => document.querySelector("[data-pay-state]").classList.contains("error")', timeout=5000)
+        assert pg.inner_text('[data-pay-state-text]') == reason
+        assert 'Гроші лишаються на балансі' in pg.inner_text('[data-pay-state-sub]')
+        n = len(site.states)
+        pg.wait_for_timeout(600)
+        assert len(site.states) == n == 2, 'опитування зупинилось'
+        assert_settled(pg)
+    run(test, pay_html())
+
+
+def test_pay_state_timeout_hint():
+    def test(pg, site):
+        site.state = lambda n: WAIT
+        pg.wait_for_function('() => document.querySelector("[data-pay-state-text]").textContent.indexOf("Якщо") === 0', timeout=5000)
+        assert pg.inner_text('[data-pay-state-text]') == "Якщо гроші списано, вони з'являться на балансі — оновіть сторінку пізніше"
+        assert pg.is_hidden('[data-pay-state-sub]')
+        n = len(site.states)
+        assert n >= 2
+        pg.wait_for_timeout(500)
+        assert len(site.states) == n, 'після 2 хв (тут — 700 мс) не опитує'
+        assert pg.url == BASE + '/'
+        assert_settled(pg)
+    run(test, pay_html(every=150, until=700))

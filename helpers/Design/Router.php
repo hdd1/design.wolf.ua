@@ -15,6 +15,8 @@ final class Router
         ['POST', '#^/brief$#', 'brief-create'],
         ['GET', '#^/orders/$#', 'orders'],
         ['GET', '#^/orders/(?<id>' . self::ID . ')/$#', 'order'],
+        // Повернення з WayForPay (returnUrl відкривається POST-ом) → 303 на ту саму сторінку GET-ом
+        ['POST', '#^/orders/(?<id>' . self::ID . ')/$#', 'order-pay-return'],
         ['GET', '#^/orders/(?<id>' . self::ID . ')/mode/$#', 'order-mode'],
         ['GET', '#^/orders/(?<id>' . self::ID . ')/pick/$#', 'order-pick'],
         ['POST', '#^/orders/(?<id>' . self::ID . ')$#', 'order-update'],
@@ -25,6 +27,8 @@ final class Router
         ['POST', '#^/orders/(?<id>' . self::ID . ')/layouts/(?<file>' . self::ID . ')/cloud$#', 'order-cloud'],
         ['GET', '#^/orders/(?<id>' . self::ID . ')/buy$#', 'order-buy-quote'],
         ['POST', '#^/orders/(?<id>' . self::ID . ')/buy$#', 'order-buy'],
+        ['POST', '#^/orders/(?<id>' . self::ID . ')/card$#', 'order-card'],
+        ['GET', '#^/orders/(?<id>' . self::ID . ')/card/(?<ref>[A-Za-z0-9-]{1,64})$#', 'order-card-state'],
         ['POST', '#^/orders/(?<id>' . self::ID . ')/rework$#', 'order-rework'],
         ['POST', '#^/orders/(?<id>' . self::ID . ')/cancel$#', 'order-cancel'],
         ['POST', '#^/orders/(?<id>' . self::ID . ')/complaint$#', 'order-complaint'],
@@ -43,6 +47,8 @@ final class Router
         ['POST', '#^/feed/(?<id>' . self::ID . ')$#', 'feed-offer'],
         ['GET', '#^/my-offers/$#', 'my-offers'],
         ['GET', '#^/earnings/$#', 'earnings'],
+        // Підтвердження оплати від WayForPay (serviceUrl): без сесії й CSRF, лише підпис
+        ['POST', '#^/pay/wayforpay$#', 'pay-wayforpay'],
     ];
 
     /** @return array{page:string,params:array<string,string>}|null */

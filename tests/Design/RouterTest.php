@@ -95,6 +95,20 @@ final class RouterTest extends TestCase
         $this->assertNull(Router::match('GET', '/orders/345/cancel'));
         $this->assertNull(Router::match('GET', '/orders/345/complaint'));
         $this->assertNull(Router::match('POST', '/orders/345/cancel/'));
+        // Етап 6: оплата карткою — сторінка з формою на WayForPay (POST), стан платежу (GET, JSON), повернення клієнта (POST
+        // returnUrl на сторінку замовлення), підтвердження WayForPay (POST /pay/wayforpay)
+        $this->assertSame(['page' => 'order-card', 'params' => ['id' => '345']], Router::match('POST', '/orders/345/card'));
+        $this->assertNull(Router::match('GET', '/orders/345/card'));
+        $this->assertSame(['page' => 'order-card-state', 'params' => ['id' => '345', 'ref' => 'design-345-12']],
+            Router::match('GET', '/orders/345/card/design-345-12'));
+        $this->assertNull(Router::match('GET', '/orders/345/card/design_345.12'));
+        $this->assertNull(Router::match('GET', '/orders/345/card/' . str_repeat('a', 65)));
+        $this->assertNull(Router::match('POST', '/orders/345/card/design-345-12'));
+        $this->assertSame(['page' => 'order-pay-return', 'params' => ['id' => '345']], Router::match('POST', '/orders/345/'));
+        $this->assertSame(['page' => 'order-update', 'params' => ['id' => '345']], Router::match('POST', '/orders/345'), 'без слеша — як було');
+        $this->assertSame(['page' => 'pay-wayforpay', 'params' => []], Router::match('POST', '/pay/wayforpay'));
+        $this->assertNull(Router::match('GET', '/pay/wayforpay'));
+        $this->assertNull(Router::withSlash('/pay/wayforpay'));
     }
 
     public function test_chat_routes(): void

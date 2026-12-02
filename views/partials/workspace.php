@@ -28,6 +28,10 @@
  *                           замовлення» під «Купую», form — відкрита форма (partials/order-cancel), reason — введене; null — ні
  * @var ?array{form:bool, text:string, last:?string} $complaint  клієнт може поскаржитися («Куплено», «Доопрацювання»): «Скарга»,
  *                           form — відкрита форма (partials/complaint-form), last — коли надіслано останню («Скаргу надіслано …»)
+ * @var ?array{ref:string, status:string, result:int, text:string, wait:bool} $pay  клієнт повернувся з WayForPay (?pay=):
+ *                           плашка оплати карткою (partials/pay-state); wait — «Купую» вимкнена з «Чекаємо підтвердження оплати
+ *                           карткою», «чий хід» схований (assets/js/pay-state.js повертає обидва, коли результат прийшов чи час
+ *                           вийшов); null — ні
  */
 use Design\Chat;
 use Design\OrderStatus;
@@ -42,6 +46,8 @@ $quote = $designer ? null : ($quote ?? null);
 $rework ??= null;
 $orderCancel = $designer ? null : ($orderCancel ?? null);
 $complaint = $designer ? null : ($complaint ?? null);
+$pay = $designer ? null : ($pay ?? null);
+$payWait = $pay['wait'] ?? false;
 $propose = $designer && !$edit && ($rework['propose'] ?? false);
 $answer = !$designer && ($rework['answer'] ?? false);
 $cancel = !$designer && $quote !== null && ($rework['cancel'] ?? false);
@@ -99,8 +105,9 @@ if ($reworkForm) {
           <div class="ws-soon">Клієнт просить правки — запропонуйте доопрацювання</div>
         <?php elseif ($quote !== null): ?>
           <button type="button" class="btn btn-primary btn-lg ws-buy" data-ws-buy aria-haspopup="dialog" aria-controls="pay-<?= $id ?>"
-            aria-describedby="ws-buy-hint-<?= $id ?>"<?= $newLayouts > 0 ? '' : ' disabled' ?>><i class="fal fa-shopping-bag"></i> Купую</button>
-          <div class="ws-soon" id="ws-buy-hint-<?= $id ?>" data-ws-buy-hint<?= $newLayouts > 0 ? ' hidden' : '' ?>>Коли дизайнер завантажить макети</div>
+            aria-describedby="ws-buy-hint-<?= $id ?> ws-buy-wait-<?= $id ?>" data-new-layouts="<?= (int)$newLayouts ?>"<?= $payWait ? ' data-pay-waiting' : '' ?><?= $newLayouts > 0 && !$payWait ? '' : ' disabled' ?>><i class="fal fa-shopping-bag"></i> Купую</button>
+          <div class="ws-soon" id="ws-buy-hint-<?= $id ?>" data-ws-buy-hint<?= $newLayouts > 0 || $payWait ? ' hidden' : '' ?>>Коли дизайнер завантажить макети</div>
+          <div class="ws-soon" id="ws-buy-wait-<?= $id ?>" data-ws-buy-wait<?= $payWait ? '' : ' hidden' ?>>Чекаємо підтвердження оплати карткою</div>
           <?php if ($cancel): ?>
           <form class="ws-rework-cancel" method="post" action="<?= $reworkUrl ?>" data-lock
             data-ws-confirm="Скасувати доопрацювання? Ціна повернеться до сплаченої, нові макети, які ви ще не купили, лишаться закритими.">
@@ -136,7 +143,10 @@ if ($reworkForm) {
     <?php if ($error !== null): ?>
     <div class="alert-d error ws-turn" role="alert"><i class="fal fa-exclamation-circle mt-1"></i><div class="fw-semibold"><?= View::e($error) ?></div></div>
     <?php endif ?>
-    <div class="alert-d <?= $turn['mine'] ? 'turn' : 'info' ?> ws-turn" data-ws-turn<?= $rework !== null ? ' data-ws-stage="' . View::e($rework['stage']) . '"' : '' ?>>
+    <?php if ($pay !== null): ?>
+    <?php View::render('partials/pay-state', ['orderId' => $id, 'pay' => $pay]) ?>
+    <?php endif ?>
+    <div class="alert-d <?= $turn['mine'] ? 'turn' : 'info' ?> ws-turn" data-ws-turn<?= $rework !== null ? ' data-ws-stage="' . View::e($rework['stage']) . '"' : '' ?><?= $payWait ? ' data-pay-hide hidden' : '' ?>>
       <span class="ic"><i class="fal <?= View::e($turn['icon']) ?>" data-ws-turn-icon></i></span>
       <div><div class="t" data-ws-turn-text><?= View::e($turn['text']) ?></div><div class="text-2 small" data-ws-turn-sub<?= $turn['sub'] === '' ? ' hidden' : '' ?>><?= View::e($turn['sub']) ?></div></div>
     </div>

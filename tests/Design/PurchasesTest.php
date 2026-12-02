@@ -1,14 +1,13 @@
 <?php
 
-use Design\DesignerException;
 use Design\Messages;
 use Design\Notify;
-use Design\OfferStatus;
 use Design\OrderStatus;
-use Design\Products;
 use Design\Purchases;
 use Design\Sql;
 use PHPUnit\Framework\TestCase;
+
+require_once __DIR__ . '/MoneyFixture.php';
 
 /**
  * Купівля з балансу (етап 5, Task 3): справжні гроші на dev — клієнт DESIGN_TEST_CUSTOMER_ID (29), дизайнер
@@ -19,181 +18,25 @@ use PHPUnit\Framework\TestCase;
  */
 final class PurchasesTest extends TestCase
 {
-    private const NB = "\u{00A0}";
-    /** Колонки customers, які тест змінює і повертає */
-    private const MONEY_COLS = ['inv_sum', 'credit', 'credit_ra', 'temp_credit_ra', 'parent_id', 'overdraft_start', 'overdraft_days'];
+    use MoneyFixture;
 
-    private int $client;
-    private int $designer;
-    /** @var array<int, array> рядки customers до тесту */
-    private array $saved = [];
-    private int $maxTransaction = 0;
-    /** @var list<int> */
-    private array $orders = [];
-    /** @var resource|null паралельний процес (test_concurrent_buy_debits_once) */
-    private $child = null;
+    private const NB = "\u{00A0}";
 
     protected function setUp(): void
     {
-        $this->client = (int)getenv('DESIGN_TEST_CUSTOMER_ID');
-        $this->designer = (int)getenv('DESIGN_TEST_DESIGNER_ID');
-        if ($this->client <= 0 || $this->designer <= 0) self::markTestSkipped('DESIGN_TEST_CUSTOMER_ID / DESIGN_TEST_DESIGNER_ID не задані');
-        Notify::$sent = [];
-        $this->maxTransaction = (int)Sql::value('SELECT COALESCE(MAX(id), 0) FROM transaction');
-        foreach ([$this->client, $this->designer] as $id) {
-            $row = Sql::one('SELECT ' . implode(', ', self::MONEY_COLS) . ' FROM customers WHERE id = ?', [$id]);
-            if ($row === null) self::markTestSkipped("Клієнта $id немає в customers");
-            $this->saved[$id] = $row;
-        }
-        // Фатальна помилка PHP не дійде до tearDown — гроші 29/25 повертає ще й завершення процесу (після tearDown — нічого не робить)
-        register_shutdown_function(function (): void {
-            if (!$this->saved) return;
-            foreach ($this->moneySteps() as $step) {
-                try {
-                    $step();
-                } catch (\Throwable) {
-                }
-            }
-            $this->saved = [];
-        });
+        $this->moneySetUp();
     }
 
-    /**
-     * Повернення грошей: зупинити паралельний процес (інакше він купить, щойно звільниться замок), відкотити відкриту транзакцію,
-     * повернути колонки customers, видалити свої рядки transaction. Для tearDown і для завершення процесу
-     * @return list<\Closure(): void>
-     */
-    private function moneySteps(): array
-    {
-        return [
-            function (): void {
-                if (is_resource($this->child)) {
-                    proc_terminate($this->child);
-                    proc_close($this->child);
-                }
-                $this->child = null;
-            },
-            static function (): void {
-                if (Sql::pdo()->inTransaction()) Sql::pdo()->rollBack();
-            },
-            function (): void {
-                foreach ($this->saved as $id => $row) {
-                    Sql::exec('UPDATE customers SET ' . implode(', ', array_map(static fn($c) => "$c = ?", self::MONEY_COLS)) . ' WHERE id = ?',
-                        [...array_values($row), $id]);
-                }
-            },
-            function (): void {
-                if ($this->saved) {
-                    Sql::exec("DELETE FROM transaction WHERE id > ? AND paymethod LIKE '[design]%' AND customer_id IN (?, ?)",
-                        [$this->maxTransaction, $this->client, $this->designer]);
-                }
-            },
-        ];
-    }
-
-    /** Кожен крок прибирання — окремо: збій одного (напр. класу ще немає) не лишає гроші 29/25 зміненими */
     protected function tearDown(): void
     {
-        $steps = [
-            ...$this->moneySteps(),
-            function (): void {
-                if (!$this->orders) return;
-                $in = implode(',', array_map('intval', $this->orders));
-                Sql::exec("DELETE FROM design_purchases WHERE order_id IN ($in)");
-                Sql::exec("DELETE FROM design_files WHERE order_id IN ($in)");
-                Sql::exec("DELETE m FROM design_messages m JOIN design_offers f ON f.id = m.offer_id WHERE f.order_id IN ($in)");
-                Sql::exec("DELETE FROM design_offers WHERE order_id IN ($in)");
-                Sql::exec("DELETE FROM design_orders WHERE id IN ($in)");
-            },
+        $this->moneyTearDown([
             static function (): void {
                 Purchases::$afterLock = null;
             },
-        ];
-        $error = null;
-        foreach ($steps as $step) {
-            try {
-                $step();
-            } catch (\Throwable $e) {
-                $error ??= $e;
-            }
-        }
-        $this->orders = [];
-        $this->saved = [];
-        Notify::$sent = [];
-        if ($error !== null) throw $error;
-    }
-
-    // ---------- підготовка ----------
-
-    /** Гроші клієнта/дизайнера на час тесту */
-    private function money(int $id, int|float $invSum, int $credit = 0, array $extra = []): void
-    {
-        $set = ['inv_sum' => $invSum, 'credit' => $credit, 'credit_ra' => 0, 'temp_credit_ra' => 0, 'parent_id' => 0,
-                'overdraft_start' => null, 'overdraft_days' => null];
-        $set = array_merge($set, $extra);
-        Sql::exec('UPDATE customers SET ' . implode(', ', array_map(static fn($c) => "$c = ?", array_keys($set))) . ' WHERE id = ?',
-            [...array_values($set), $id]);
-    }
-
-    /**
-     * Замовлення клієнта з обраною пропозицією дизайнера (D, P, k), $layouts нових активних макетів
-     * @return array{0:int, 1:int} [orderId, offerId]
-     */
-    private function order(int $p = 800, int $d = 640, int $layouts = 1, int $status = OrderStatus::IN_WORK, array $orderExtra = []): array
-    {
-        $orderId = Sql::insert('design_orders', [
-            'customer_id' => $this->client,
-            'product_id' => Products::visible()[0]['id'],
-            'status' => $status,
-            'title' => 'Тест купівлі',
-            'answers' => '[]',
-        ] + $orderExtra);
-        $this->orders[] = $orderId;
-        $offerId = Sql::insert('design_offers', [
-            'order_id' => $orderId, 'designer_id' => $this->designer, 'status' => OfferStatus::CHOSEN,
-            'text' => 'Зроблю', 'price_designer' => $d, 'markup_percent' => 25, 'price_client' => $p, 'deadline' => date('Y-m-d'),
-        ]);
-        Sql::exec('UPDATE design_orders SET chosen_offer_id = ?, chosen_at = NOW() WHERE id = ?', [$offerId, $orderId]);
-        for ($i = 1; $i <= $layouts; $i++) $this->layout($orderId, "Макет $i");
-        return [$orderId, $offerId];
-    }
-
-    private function layout(int $orderId, string $label, int $status = 1, ?int $purchaseId = null): int
-    {
-        return Sql::insert('design_files', [
-            'order_id' => $orderId, 'label' => $label, 'original_name' => "$label.pdf", 'file' => bin2hex(random_bytes(4)) . '.pdf',
-            'size' => 1000, 'md5' => md5($label), 'status' => $status, 'purchase_id' => $purchaseId,
         ]);
     }
 
-    private function balance(int $id): array
-    {
-        $r = Sql::one('SELECT inv_sum, credit, overdraft_start, overdraft_days FROM customers WHERE id = ?', [$id]);
-        return ['inv_sum' => (int)round((float)$r['inv_sum']), 'credit' => (int)$r['credit'],
-                'overdraft_start' => $r['overdraft_start'], 'overdraft_days' => $r['overdraft_days'] === null ? null : (int)$r['overdraft_days']];
-    }
-
-    /** @return list<array> рядки transaction цього тесту */
-    private function transactions(): array
-    {
-        return Sql::all("SELECT * FROM transaction WHERE id > ? AND paymethod LIKE '[design]%' AND customer_id IN (?, ?) ORDER BY id",
-            [$this->maxTransaction, $this->client, $this->designer]);
-    }
-
-    private function purchases(int $orderId): array
-    {
-        return Sql::all('SELECT * FROM design_purchases WHERE order_id = ? ORDER BY id', [$orderId]);
-    }
-
-    private function assertRefused(callable $fn, string $msg): void
-    {
-        try {
-            $fn();
-            $this->fail('очікувалась відмова: ' . $msg);
-        } catch (DesignerException $e) {
-            $this->assertSame($msg, $e->getMessage());
-        }
-    }
+    // ---------- підготовка: MoneyFixture (гроші 29/25, замовлення, макети, баланси, transaction) ----------
 
     /** Нічого не рушилось: баланси, transaction, design_purchases, макети, статус */
     private function assertNothingMoved(int $orderId, array $clientBefore, array $designerBefore, int $status = OrderStatus::IN_WORK): void
@@ -218,6 +61,7 @@ final class PurchasesTest extends TestCase
         $this->assertSame([
             'amount_client' => 800, 'amount_designer' => 640, 'price_client' => 800, 'price_designer' => 640,
             'balance' => 1000, 'credit' => 0, 'after' => 200, 'can' => true, 'reason' => '', 'new_layouts' => 2,
+            'card' => 0, 'debtor' => false, 'debtor_text' => '',
         ], $q);
 
         $this->money($this->client, 100, 200);
@@ -229,6 +73,88 @@ final class PurchasesTest extends TestCase
 
         $this->money($this->client, -2000, 1000);
         $this->assertSame('Не вистачає 1' . self::NB . '800 грн', Purchases::quote($orderId, $this->client)['reason']);
+    }
+
+    /**
+     * Етап 6: card — недостача реальних грошей Y = P − max(inv_sum, 0) (кредит не враховується; копійки — вгору до гривні),
+     * debtor — inv_sum < −credit або прострочений овердрафт (як блокування wolf.ua)
+     */
+    public function test_quote_card_and_debtor(): void
+    {
+        [$orderId] = $this->order(1200, 960);
+        $debtor = 'Спершу погасіть заборгованість на wolf.ua';
+        $pick = static fn(array $q): array => [$q['card'], $q['debtor'], $q['debtor_text']];
+
+        $this->money($this->client, 500);
+        $this->assertSame([700, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // Кредит на картку не впливає: карткою — та сама недостача реальних грошей
+        $this->money($this->client, 500, 100000);
+        $this->assertSame([700, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        $this->money($this->client, 1200);
+        $this->assertSame([0, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        $this->money($this->client, 5000);
+        $this->assertSame([0, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // Копійки: 1199,50 — бракує 0,50 → карткою 1 грн
+        $this->money($this->client, 1199.5);
+        $this->assertSame([1, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // У мінусі в межах кредиту — карткою вся ціна, не боржник (рівно −credit — ще не боржник)
+        $this->money($this->client, -300, 1000);
+        $this->assertSame([1200, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        $this->money($this->client, -1000, 1000);
+        $this->assertSame([1200, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        $this->money($this->client, 0);
+        $this->assertSame([1200, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // За межею кредиту — боржник
+        $this->money($this->client, -1000.5, 1000);
+        $this->assertSame([1200, true, $debtor], $pick(Purchases::quote($orderId, $this->client)));
+        // Прострочений овердрафт — боржник і в межах кредиту; останній день терміну — ще ні
+        $this->money($this->client, -100, 100000, ['overdraft_start' => date('Y-m-d', strtotime('-40 days')), 'overdraft_days' => 30]);
+        $this->assertSame([1200, true, $debtor], $pick(Purchases::quote($orderId, $this->client)));
+        $this->money($this->client, -100, 100000, ['overdraft_start' => date('Y-m-d', strtotime('-30 days')), 'overdraft_days' => 30]);
+        $this->assertSame([1200, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // Стара дата овердрафту при плюсі — не боржник
+        $this->money($this->client, 100, 0, ['overdraft_start' => date('Y-m-d', strtotime('-100 days')), 'overdraft_days' => 30]);
+        $this->assertSame([1100, false, ''], $pick(Purchases::quote($orderId, $this->client)));
+        // Доопрацювання без доплати (P = 0) — картка не потрібна
+        [$zero] = $this->order(800, 640, 1, OrderStatus::REWORK, ['paid_client' => 800, 'paid_designer' => 640]);
+        $this->money($this->client, 0);
+        $this->assertSame([0, false, ''], $pick(Purchases::quote($zero, $this->client)));
+    }
+
+    /**
+     * Купівля після зарахування картки (cardFunded): клієнт був у мінусі −300 з початим овердрафтом, +500 карткою → 200,
+     * купівля 500 → знов −300, і дата початку овердрафту лишається тією ж (без cardFunded — етап 5 — стала б сьогоднішньою).
+     * Дати немає — як на етапі 5: від сьогодні
+     */
+    public function test_card_funded_keeps_overdraft_start(): void
+    {
+        $start = date('Y-m-d', strtotime('-5 days'));
+
+        [$orderId] = $this->order(500, 400);
+        $this->money($this->client, 200, 1000, ['overdraft_start' => $start, 'overdraft_days' => 30]);
+        Purchases::buy($orderId, $this->client, 500, cardFunded: true);
+        $this->assertSame(['inv_sum' => -300, 'credit' => 1000, 'overdraft_start' => $start, 'overdraft_days' => 30],
+            $this->balance($this->client));
+
+        // Те саме без cardFunded — правило етапу 5 (був ≥ 0 → овердрафт від сьогодні)
+        [$second] = $this->order(500, 400);
+        $this->money($this->client, 200, 1000, ['overdraft_start' => $start, 'overdraft_days' => 30]);
+        Purchases::buy($second, $this->client, 500);
+        $this->assertSame(date('Y-m-d'), $this->balance($this->client)['overdraft_start']);
+
+        // cardFunded, дати немає — від сьогодні, термін 30
+        [$third] = $this->order(500, 400);
+        $this->money($this->client, 200, 1000);
+        Purchases::buy($third, $this->client, 500, cardFunded: true);
+        $this->assertSame(['inv_sum' => -300, 'credit' => 1000, 'overdraft_start' => date('Y-m-d'), 'overdraft_days' => 30],
+            $this->balance($this->client));
+
+        // cardFunded, у мінус не пішов — дата не чіпається (і стара лишається як є)
+        [$fourth] = $this->order(500, 400);
+        $this->money($this->client, 500, 0, ['overdraft_start' => $start, 'overdraft_days' => 30]);
+        Purchases::buy($fourth, $this->client, 500, cardFunded: true);
+        $this->assertSame(['inv_sum' => 0, 'credit' => 0, 'overdraft_start' => $start, 'overdraft_days' => 30],
+            $this->balance($this->client));
     }
 
     public function test_buy_moves_money_and_writes_rows(): void

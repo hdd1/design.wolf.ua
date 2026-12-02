@@ -22,12 +22,15 @@ final class Purchases
     /** Термін овердрафту за замовчуванням, днів (як Customer::overDraft() wolf.ua) */
     private const OVERDRAFT_DAYS = 30;
 
-    private const ERR_NOT_FOUND = 'Замовлення не знайдено';
-    private const ERR_BOUGHT = 'Макети вже куплено';
-    private const ERR_STATUS = 'Замовлення зараз не можна купити';
-    private const ERR_NO_LAYOUTS = 'Немає макетів для купівлі';
+    // Відмови (public — ті самі тексти в CardPayments::create)
+    public const ERR_NOT_FOUND = 'Замовлення не знайдено';
+    public const ERR_BOUGHT = 'Макети вже куплено';
+    public const ERR_STATUS = 'Замовлення зараз не можна купити';
+    public const ERR_NO_LAYOUTS = 'Немає макетів для купівлі';
     private const ERR_PRICE = 'Ціна змінилася — перевірте суму';
-    private const ERR_SUB = 'З субакаунта купити не можна — потрібен основний акаунт wolf.ua';
+    public const ERR_SUB = 'З субакаунта купити не можна — потрібен основний акаунт wolf.ua';
+    /** Боржник (debtor()) — ні покупки карткою, ні створення платежу (етап 6) */
+    public const DEBTOR_TEXT = 'Спершу погасіть заборгованість на wolf.ua';
 
     private const BUYABLE = [OrderStatus::IN_WORK, OrderStatus::REWORK];
 
@@ -40,8 +43,10 @@ final class Purchases
 
     /**
      * Що покаже вікно оплати. null — не клієнт цього замовлення або статус не «В роботі» / «Доопрацювання».
-     * can = false за будь-якої причини (reason — текст для клієнта). Сума 0 (доопрацювання без доплати) — без перевірок грошей
-     * @return array{amount_client:int, amount_designer:int, price_client:int, price_designer:int, balance:int, credit:int, after:int, can:bool, reason:string, new_layouts:int}|null
+     * can = false за будь-якої причини (reason — текст для клієнта). Сума 0 (доопрацювання без доплати) — без перевірок грошей.
+     * Етап 6: card — скільки доплатити карткою, Y = P − max(inv_sum, 0) (лише реальні гроші, кредит не враховується; копійки
+     * балансу — вниз, тож Y вгору до гривні), не менше 0; debtor — боржник (debtor()), debtor_text — пояснення або ''
+     * @return array{amount_client:int, amount_designer:int, price_client:int, price_designer:int, balance:int, credit:int, after:int, can:bool, reason:string, new_layouts:int, card:int, debtor:bool, debtor_text:string}|null
      */
     public static function quote(int $orderId, int $customerId): ?array
     {
@@ -58,6 +63,7 @@ final class Purchases
         // Вниз до гривні: показаний залишок не суперечить can (799,50 при P = 800 → 799, «Не вистачає 1 грн»)
         $balance = (int)floor(self::cents($c['inv_sum']) / 100);
         $reason = self::refusal($newLayouts, $c, $p);
+        $debtor = self::debtor($c);
 
         return [
             'amount_client' => $p,
@@ -70,16 +76,33 @@ final class Purchases
             'can' => $reason === '',
             'reason' => $reason,
             'new_layouts' => $newLayouts,
+            'card' => max(0, $p - max($balance, 0)),
+            'debtor' => $debtor,
+            'debtor_text' => $debtor ? self::DEBTOR_TEXT : '',
         ];
     }
 
     /**
+     * Боржник (як блокування wolf.ua): inv_sum < −credit або прострочений овердрафт (overdraftLate). $c — рядок customers
+     * (inv_sum, credit, overdraft_start, overdraft_days). Етап 6: боржник не платить карткою — ні створення платежу, ні
+     * покупки після зарахування
+     */
+    public static function debtor(array $c): bool
+    {
+        return self::cents($c['inv_sum']) < -(int)$c['credit'] * 100 || self::overdraftLate($c) > 0;
+    }
+
+    /**
      * Проведення купівлі (спека «Оплата з балансу», кроки 1–7) однією транзакцією. expectedAmount — сума, яку клієнт бачив
-     * у вікні: інша → «Ціна змінилася», нічого не списано. Будь-яка відмова — DesignerException і повний відкат
+     * у вікні: інша → «Ціна змінилася», нічого не списано. Будь-яка відмова — DesignerException і повний відкат.
+     * cardFunded (етап 6, CardPayments::callback) — купівля одразу після зарахування оплати карткою, і клієнт був у мінусі ДО
+     * поповнення: перевірки ті самі, але почата дата овердрафту (overdraft_start) не перезапускається — це той самий овердрафт
+     * (inv_sum тут уже з поповненням, тож правило «був ≥ 0 → від сьогодні» його б перезапустило); дати немає — як завжди, від
+     * сьогодні. Був ≥ 0 до картки — CardPayments передає false: правило етапу 5
      * @return array{purchase_id:int, amount_client:int, amount_designer:int, designer_id:int}
      * @throws DesignerException
      */
-    public static function buy(int $orderId, int $customerId, int $expectedAmount): array
+    public static function buy(int $orderId, int $customerId, int $expectedAmount, bool $cardFunded = false): array
     {
         $pdo = Sql::pdo();
         $pdo->beginTransaction();
@@ -123,8 +146,10 @@ final class Purchases
                 if (Sql::exec('UPDATE customers SET inv_sum = inv_sum - ? WHERE id = ? AND inv_sum + credit >= ?', [$p, $customerId, $p]) !== 1) {
                     throw new DesignerException(self::short($payer, $p));
                 }
-                // 5. Уперше пішов у мінус (був ≥ 0 або дату не почато) — овердрафт від сьогодні, термін 30 днів, якщо не задано
-                $wasNegative = (float)$payer['inv_sum'] < 0 && self::date($payer['overdraft_start']) !== null;
+                // 5. Уперше пішов у мінус (був ≥ 0 або дату не почато) — овердрафт від сьогодні, термін 30 днів, якщо не задано.
+                // Оплата карткою з мінуса (cardFunded): inv_sum тут — уже з поповненням, «був ≥ 0» хибне — почату дату не чіпаємо
+                $started = self::date($payer['overdraft_start']) !== null;
+                $wasNegative = $started && ($cardFunded || (float)$payer['inv_sum'] < 0);
                 if (!$wasNegative) {
                     Sql::exec('UPDATE customers SET overdraft_start = ?, overdraft_days = COALESCE(overdraft_days, ?) WHERE id = ? AND inv_sum < 0',
                         [date('Y-m-d'), self::OVERDRAFT_DAYS, $customerId]);

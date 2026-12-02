@@ -3,7 +3,7 @@
  * Опубліковане замовлення клієнта (макети 6.4): шапка, «чий хід», бриф, пропозиції або стан режиму 2, листування збоку
  * (на телефоні — окремим екраном, коли відкрите посиланням ?chat=)
  * @var array $order Orders::get @var ?string $state Offers::mode2State()['state'] @var array{mine:bool,icon:string,title:string,sub:string} $alert
- * @var ?string $error @var bool $list чи показувати пропозиції @var list<array> $cards Offers::forOrder без відмов
+ * @var ?string $error @var ?string $notice нейтральний рядок (оплата карткою ще обробляється, а робочого простору немає) @var bool $list чи показувати пропозиції @var list<array> $cards Offers::forOrder без відмов
  * @var ?array $chosen обрана пропозиція @var \Closure $choosable @var ?array $waiting @var ?array $refused @var ?array $offered картки режиму 2
  * @var ?array $reason повідомлення дизайнера з причиною відмови @var int $sel відкрите листування
  * @var ?array $chat параметри partials/chat @var bool $chatOpen @var string $csrf
@@ -39,6 +39,9 @@ $filled = count(array_filter($order['answers'], static fn($p) => $p['a'] !== '')
 
       <?php if ($error !== null): ?>
         <div class="alert-d error mt-4" role="alert"><i class="fal fa-exclamation-circle mt-1"></i><div class="fw-semibold"><?= View::e($error) ?></div></div>
+      <?php endif ?>
+      <?php if (($notice ?? null) !== null): ?>
+        <div class="alert-d info mt-4" role="status" data-pay-notice><i class="fal fa-info-circle mt-1"></i><div><?= View::e($notice) ?></div></div>
       <?php endif ?>
 
       <div class="alert-d <?= View::e($alert['kind'] ?? ($alert['mine'] ? 'turn' : 'info')) ?> mt-4">
